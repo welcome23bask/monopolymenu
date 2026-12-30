@@ -126,10 +126,12 @@ static int dumpIntegrity(void) {
 
 static void diagWrite(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-    BOOL d1 = [[@"hi" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[docs stringByAppendingPathComponent:@"golog.txt"] atomically:YES];
-    BOOL d2 = [[@"hi" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[caches stringByAppendingPathComponent:@"golog.txt"] atomically:YES];
-    updateLabel([NSString stringWithFormat:@"W doc=%d cache=%d", d1, d2]);
+    NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
+    BOOL w = [[@"hi" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:p atomically:YES];
+    NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:docs error:nil];
+    BOOL has = [items containsObject:@"golog.txt"];
+    logLine([NSString stringWithFormat:@"diag docs=%@ count=%lu has=%d", docs, (unsigned long)items.count, has]);
+    updateLabel([NSString stringWithFormat:@"D%lu G%d W%d", (unsigned long)items.count, has, w]);
 }
 
 static void setup(void) {
