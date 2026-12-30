@@ -1,0 +1,134 @@
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <string.h>
+
+static void logLine(NSString *s) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *p = [docs stringByAppendingPathComponent:@"go.log"];
+    NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    if (old.length > 8000) old = [old substringFromIndex:old.length - 8000];
+    [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+typedef void *Il2CppClass;
+typedef void *MethodInfo;
+
+static void *(*p_domain_get)(void);
+static void **(*p_get_assemblies)(void *domain, size_t *size);
+static void *(*p_assembly_get_image)(void *asm_);
+static int (*p_image_get_class_count)(void *image);
+static void *(*p_image_get_class)(void *image, int idx);
+static const char *(*p_class_get_name)(void *klass);
+static void *(*p_class_get_method_from_name)(void *klass, const char *name, int args);
+static void (*p_thread_attach)(void *domain);
+
+static UILabel *gLabel;
+static UIWindow *gWin;
+static void (*orig_setRoll)(void *self, void *arr);
+
+static void updateLabel(NSString *t) {
+    dispatch_async(dispatch_get_main_queue(), ^{ gLabel.text = t; });
+}
+
+static void hook_setRoll(void *self, void *arr) {
+    if (arr) {
+        int len = *(int *)((char *)arr + 0x18);
+        int *data = (int *)((char *)arr + 0x20);
+        if (len > 0 && len < 8) {
+            NSMutableString *s = [NSMutableString stringWithString:@"NEXT ROLL: "];
+            for (int i = 0; i < len; i++) [s appendFormat:@"%d ", data[i]];
+            logLine(s);
+            updateLabel(s);
+        }
+    }
+    orig_setRoll(self, arr);
+}
+
+static void *findClass(const char *name) {
+    size_t n = 0;
+    void **asms = p_get_assemblies(p_domain_get(), &n);
+    for (size_t i = 0; i < n; i++) {
+        void *img = p_assembly_get_image(asms[i]);
+        int c = p_image_get_class_count(img);
+        for (int j = 0; j < c; j++) {
+            void *k = p_image_get_class(img, j);
+            const char *nm = p_class_get_name(k);
+            if (nm && strcmp(nm, name) == 0) return k;
+        }
+    }
+    return NULL;
+}
+
+static void setup(void) {
+    p_domain_get = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    p_get_assemblies = dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+    p_assembly_get_image = dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    p_image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+    p_image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+    p_class_get_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+    p_class_get_method_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+    p_thread_attach = dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+
+    logLine([NSString stringWithFormat:@"il2cpp domain=%p", p_domain_get]);
+    if (!p_domain_get) return;
+
+    void *dom = p_domain_get();
+    if (p_thread_attach) p_thread_attach(dom);
+
+    void *k = findClass("RollClientActionV2");
+    logLine([NSString stringWithFormat:@"class RollClientActionV2 = %p", k]);
+    if (!k) return;
+
+    MethodInfo *m = p_class_get_method_from_name(k, "set_RollResult", 1);
+    logLine([NSString stringWithFormat:@"set_RollResult = %p", m]);
+    if (!m) return;
+
+    orig_setRoll = *(void **)m;
+    *(void **)m = (void *)hook_setRoll;
+    logLine(@"hooked set_RollResult");
+}
+
+static UIWindowScene *activeScene(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (s.activationState == UISceneActivationStateForegroundActive &&
+            [s isKindOfClass:UIWindowScene.class])
+            return (UIWindowScene *)s;
+    }
+    return nil;
+}
+
+static int gTries;
+
+static void buildOverlay(void) {
+    UIWindowScene *sc = activeScene();
+    if (!sc) {
+        if (gTries++ < 60)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ buildOverlay(); });
+        return;
+    }
+    gWin = [[UIWindow alloc] initWithWindowScene:sc];
+    gWin.windowLevel = UIWindowLevelAlert + 102;
+    gWin.backgroundColor = UIColor.clearColor;
+    gWin.frame = CGRectMake(0, 0, 320, 60);
+    gWin.rootViewController = [UIViewController new];
+    gWin.rootViewController.view.userInteractionEnabled = NO;
+    gWin.hidden = NO;
+
+    gLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 320, 60)];
+    gLabel.text = @"NEXT ROLL: -";
+    gLabel.textColor = UIColor.greenColor;
+    gLabel.font = [UIFont boldSystemFontOfSize:22];
+    gLabel.textAlignment = NSTextAlignmentCenter;
+    gLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+    [gWin.rootViewController.view addSubview:gLabel];
+}
+
+__attribute__((constructor)) static void start(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        setup();
+        buildOverlay();
+    });
+}
