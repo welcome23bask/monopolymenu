@@ -50,6 +50,16 @@ static void hook_setRoll(void *self, void *arr) {
     orig_setRoll(self, arr);
 }
 
+static bool hook_getAppTrusted(void *self) {
+    logLine(@"IsAppTrusted -> true");
+    return true;
+}
+
+static bool hook_getDeviceTrusted(void *self) {
+    logLine(@"IsDeviceTrusted -> true");
+    return true;
+}
+
 static void *findClass(const char *name) {
     if (!p_get_assemblies || !p_assembly_get_image || !p_image_get_class_count ||
         !p_image_get_class || !p_class_get_name || !p_domain_get) return NULL;
@@ -161,15 +171,30 @@ static void setup(void) {
 
         void *k = findClass("RollClientActionV2");
         logLine([NSString stringWithFormat:@"class=%p", k]);
-        if (!k) return;
+        if (k) {
+            MethodInfo *m = p_class_get_method_from_name(k, "set_RollResult", 1);
+            logLine([NSString stringWithFormat:@"method=%p", m]);
+            if (m) {
+                orig_setRoll = *(void **)m;
+                *(void **)m = (void *)hook_setRoll;
+                logLine(@"hooked set_RollResult");
+            }
+        }
 
-        MethodInfo *m = p_class_get_method_from_name(k, "set_RollResult", 1);
-        logLine([NSString stringWithFormat:@"method=%p", m]);
-        if (!m) return;
-
-        orig_setRoll = *(void **)m;
-        *(void **)m = (void *)hook_setRoll;
-        logLine(@"hooked set_RollResult");
+        void *ir = findClass("IntegrityReportResponse");
+        logLine([NSString stringWithFormat:@"IntegrityReportResponse=%p", ir]);
+        if (ir) {
+            MethodInfo *ma = p_class_get_method_from_name(ir, "get_IsAppTrusted", 0);
+            if (ma) {
+                *(void **)ma = (void *)hook_getAppTrusted;
+                logLine(@"hooked get_IsAppTrusted");
+            }
+            MethodInfo *md = p_class_get_method_from_name(ir, "get_IsDeviceTrusted", 0);
+            if (md) {
+                *(void **)md = (void *)hook_getDeviceTrusted;
+                logLine(@"hooked get_IsDeviceTrusted");
+            }
+        }
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"exc %@", e.reason]);
     }
