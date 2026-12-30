@@ -1,0 +1,37 @@
+name: wbcs
+on: [workflow_dispatch]
+jobs:
+  wbcs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: get ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download clean -p '*.ipa' -D .
+      - name: unpack
+        run: |
+          mkdir work
+          cd work
+          unzip -q ../*.ipa
+          cd ..
+      - name: grep
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          needles = [b"WBCS", b"StoreStatus", b"LastAppSRT", b"LastDevSRT", b"GameIntegrity", b"Integrity_Restricted"]
+          for root, dirs, files in os.walk("work/Payload"):
+              for f in files:
+                  p = os.path.join(root, f)
+                  try:
+                      d = open(p, "rb").read()
+                  except Exception:
+                      continue
+                  if not any(n in d for n in needles):
+                      continue
+                  for m in re.finditer(rb"[ -~]{4,140}", d):
+                      s = m.group()
+                      if any(n in s for n in needles):
+                          print("%s | %s" % (p.replace("work/Payload/", ""), s.decode("ascii", "ignore")))
+          print("done")
+          EOF
