@@ -1,13 +1,14 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 #import <string.h>
 
 static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"go.log"];
     NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    if (old.length > 8000) old = [old substringFromIndex:old.length - 8000];
+    if (old.length > 12000) old = [old substringFromIndex:old.length - 12000];
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -68,7 +69,6 @@ static void hookCloudKit(void) {
     @try {
         Class ck = NSClassFromString(@"CKContainer");
         if (!ck) { logLine(@"CKContainer missing"); return; }
-
         Method m = class_getClassMethod(ck, NSSelectorFromString(@"defaultContainer"));
         if (m) {
             method_setImplementation(m, imp_implementationWithBlock(^id(id self) {
@@ -86,6 +86,48 @@ static void hookCloudKit(void) {
         logLine(@"CloudKit hooked");
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"CK exc %@", e.reason]);
+    }
+}
+
+static void dumpIntegrity(void) {
+    @try {
+        uint32_t n = _dyld_image_count();
+        for (uint32_t i = 0; i < n; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm && (strstr(nm, "withbuddies") || strstr(nm, "Playgami") ||
+                       strstr(nm, "integrity") || strstr(nm, "Integrity")))
+                logLine([NSString stringWithFormat:@"IMG %s", nm]);
+        }
+        int total = objc_getClassList(NULL, 0);
+        if (total <= 0) return;
+        __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * total);
+        if (!cls) return;
+        total = objc_getClassList(cls, total);
+        int hits = 0;
+        for (int i = 0; i < total; i++) {
+            const char *img = class_getImageName(cls[i]);
+            if (!img) continue;
+            if (strstr(img, "withbuddies") || strstr(img, "Playgami") ||
+                strstr(img, "integrity") || strstr(img, "Integrity")) {
+                logLine([NSString stringWithFormat:@"CLS %s", class_getName(cls[i])]);
+                unsigned int mn = 0;
+                Method *ms = class_copyMethodList(cls[i], &mn);
+                for (unsigned int j = 0; j < mn && j < 20; j++)
+                    logLine([NSString stringWithFormat:@"  - %@", NSStringFromSelector(method_getName(ms[j]))]);
+                free(ms);
+                Class mc = object_getClass(cls[i]);
+                ms = class_copyMethodList(mc, &mn);
+                for (unsigned int j = 0; j < mn && j < 20; j++)
+                    logLine([NSString stringWithFormat:@"  + %@", NSStringFromSelector(method_getName(ms[j]))]);
+                free(ms);
+                hits++;
+                if (hits > 14) break;
+            }
+        }
+        logLine([NSString stringWithFormat:@"integrity classes=%d", hits]);
+        free((void *)cls);
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"integrity exc %@", e.reason]);
     }
 }
 
@@ -169,6 +211,8 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ dumpIntegrity(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         logLine(@"start");
