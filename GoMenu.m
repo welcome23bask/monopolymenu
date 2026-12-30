@@ -108,6 +108,7 @@ static void hookIntegrity(void) {
             Method m2 = class_getInstanceMethod(pv, NSSelectorFromString(@"isValid"));
             if (m2) {
                 method_setImplementation(m2, imp_implementationWithBlock(^BOOL(id me) {
+                    logLine(@"AMFI isValid -> YES");
                     return YES;
                 }));
                 logLine(@"hooked isValid");
@@ -124,6 +125,15 @@ static void hookIntegrity(void) {
                     logLine(@"ValidationMetrics dispatch blocked");
                 }));
                 logLine(@"hooked dispatchMetrics");
+            }
+            Method m2 = class_getClassMethod(vm, NSSelectorFromString(@"sendSHA1CodeDirectoryMetricWithFilename:withSigningID:withCDHash:withTeamID:withBundleID:withVersion:withIsApple:withSigningYear:withExecutableFormat:withHasRestrictedEntitlements:"));
+            if (m2) {
+                method_setImplementation(m2, imp_implementationWithBlock(^(id me, id a1, id a2, id a3, id a4, id a5, id a6, id a7, id a8, id a9, id a10) {
+                    logLine(@"ValidationMetrics SHA1 metric blocked");
+                }));
+                logLine(@"hooked sendSHA1 metric");
+            } else {
+                logLine(@"sendSHA1 metric missing");
             }
         } else {
             logLine(@"ValidationMetrics missing");
