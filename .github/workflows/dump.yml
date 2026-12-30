@@ -39,29 +39,27 @@ jobs:
         run: |
           OUTDIR=$(cat outdir.txt)
           python3 - "$OUTDIR/dump.cs" <<'EOF'
-          import sys
+          import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          keys = ["BeginRoll", "RollClientActionV2", "RollResult", "DiceRoll", "RollDice",
-                  "RollService", "RollResponse", "RollRequest", "class Roll", "class Dice"]
-          seen = set()
-          printed = 0
+          decl = re.compile(r'\b(class|struct|interface|enum)\s+([A-Za-z0-9_`<>.]*(?:Roll|Dice)[A-Za-z0-9_`<>.]*)')
+          targets = []
           for i, l in enumerate(lines):
-              if not any(k in l for k in keys):
-                  continue
-              j = i
-              while j >= 0 and "class " not in lines[j] and "struct " not in lines[j]:
-                  j -= 1
-              if j < 0 or j in seen:
-                  continue
-              seen.add(j)
-              print("=" * 20, lines[j].strip()[:180])
-              k = j
-              end = min(len(lines), j + 140)
-              while k < end:
-                  print(lines[k][:200])
-                  k += 1
-              printed += 1
-              if printed >= 10:
-                  break
-          print("classes printed:", printed)
+              m = decl.search(l)
+              if m:
+                  targets.append((i, m.group(2)))
+          print("classes:", len(targets))
+          for i, n in targets[:200]:
+              print("DECL", i, n)
+          want = re.compile(r'(RollClientAction|RollResult|DiceRoll|RollGenerator|RollService|RollModel|RollAction)', re.I)
+          seen = set()
+          for i, n in targets:
+              if want.search(n) and i not in seen:
+                  seen.add(i)
+                  print("=" * 20, n)
+                  k = i
+                  while k < len(lines) and k < i + 120:
+                      print(lines[k][:200])
+                      k += 1
+                  if len(seen) >= 8:
+                      break
           EOF
