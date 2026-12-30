@@ -39,12 +39,29 @@ jobs:
         run: |
           OUTDIR=$(cat outdir.txt)
           python3 - "$OUTDIR/dump.cs" <<'EOF'
-          import re, sys
+          import sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          print("dump.cs lines:", len(lines))
-          pat = re.compile(r'(dice|roll|random|rng)', re.I)
-          hits = [l for l in lines if pat.search(l)]
-          print("matches:", len(hits))
-          for l in hits[:120]:
-              print(l.strip()[:200])
+          keys = ["BeginRoll", "RollClientActionV2", "RollResult", "DiceRoll", "RollDice",
+                  "RollService", "RollResponse", "RollRequest", "class Roll", "class Dice"]
+          seen = set()
+          printed = 0
+          for i, l in enumerate(lines):
+              if not any(k in l for k in keys):
+                  continue
+              j = i
+              while j >= 0 and "class " not in lines[j] and "struct " not in lines[j]:
+                  j -= 1
+              if j < 0 or j in seen:
+                  continue
+              seen.add(j)
+              print("=" * 20, lines[j].strip()[:180])
+              k = j
+              end = min(len(lines), j + 140)
+              while k < end:
+                  print(lines[k][:200])
+                  k += 1
+              printed += 1
+              if printed >= 10:
+                  break
+          print("classes printed:", printed)
           EOF
