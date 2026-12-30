@@ -92,13 +92,6 @@ static void hookCloudKit(void) {
 static int dumpIntegrity(void) {
     int hits = 0;
     @try {
-        uint32_t n = _dyld_image_count();
-        for (uint32_t i = 0; i < n; i++) {
-            const char *nm = _dyld_get_image_name(i);
-            if (nm && (strstr(nm, "withbuddies") || strstr(nm, "Playgami") ||
-                       strstr(nm, "integrity") || strstr(nm, "Integrity")))
-                logLine([NSString stringWithFormat:@"IMG %s", nm]);
-        }
         int total = objc_getClassList(NULL, 0);
         if (total <= 0) return 0;
         __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * total);
@@ -128,8 +121,15 @@ static int dumpIntegrity(void) {
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"integrity exc %@", e.reason]);
     }
-    logLine([NSString stringWithFormat:@"integrity classes=%d", hits]);
     return hits;
+}
+
+static void diagWrite(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    BOOL d1 = [[@"hi" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[docs stringByAppendingPathComponent:@"golog.txt"] atomically:YES];
+    BOOL d2 = [[@"hi" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[caches stringByAppendingPathComponent:@"golog.txt"] atomically:YES];
+    updateLabel([NSString stringWithFormat:@"W doc=%d cache=%d", d1, d2]);
 }
 
 static void setup(void) {
@@ -142,11 +142,6 @@ static void setup(void) {
         p_class_get_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
         p_class_get_method_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
         p_thread_attach = dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-
-        logLine([NSString stringWithFormat:@"sym domain=%d asms=%d img=%d cnt=%d cls=%d name=%d meth=%d attach=%d",
-                 p_domain_get != NULL, p_get_assemblies != NULL, p_assembly_get_image != NULL,
-                 p_image_get_class_count != NULL, p_image_get_class != NULL,
-                 p_class_get_name != NULL, p_class_get_method_from_name != NULL, p_thread_attach != NULL]);
 
         if (!p_domain_get || !p_class_get_method_from_name) { logLine(@"missing core syms"); return; }
 
@@ -219,8 +214,9 @@ __attribute__((constructor)) static void start(void) {
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        logLine(@"start");
         setup();
         buildOverlay();
     });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ diagWrite(); });
 }
