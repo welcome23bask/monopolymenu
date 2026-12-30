@@ -95,6 +95,72 @@ static void hookCloudKit(void) {
     }
 }
 
+static void hookDeviceCheck(void) {
+    @try {
+        dlopen("/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck", RTLD_LAZY);
+
+        Class dc = NSClassFromString(@"DCAppAttestService");
+        if (dc) {
+            Method ms = class_getClassMethod(dc, NSSelectorFromString(@"isSupported"));
+            if (ms) {
+                method_setImplementation(ms, imp_implementationWithBlock(^BOOL(id me) {
+                    logLine(@"DCAppAttest isSupported -> YES");
+                    return YES;
+                }));
+            }
+            Method mg = class_getInstanceMethod(dc, NSSelectorFromString(@"generateKeyWithCompletionHandler:"));
+            if (mg) {
+                method_setImplementation(mg, imp_implementationWithBlock(^(id me, id handler) {
+                    logLine(@"DCAppAttest generateKey");
+                    if (handler) {
+                        void (^cb)(NSString *, NSError *) = handler;
+                        cb(@"fake-attest-key-id", nil);
+                    }
+                }));
+            }
+            Method ma = class_getInstanceMethod(dc, NSSelectorFromString(@"attestKey:clientDataHash:completionHandler:"));
+            if (ma) {
+                method_setImplementation(ma, imp_implementationWithBlock(^(id me, NSString *keyId, NSData *hash, id handler) {
+                    logLine([NSString stringWithFormat:@"DCAppAttest attestKey %@ hashlen=%lu", keyId ?: @"-", (unsigned long)hash.length]);
+                    if (handler) {
+                        void (^cb)(NSData *, NSError *) = handler;
+                        cb([@"FAKEATTESTATIONDATA" dataUsingEncoding:NSUTF8StringEncoding], nil);
+                    }
+                }));
+            }
+            logLine(@"DCAppAttestService hooked");
+        } else {
+            logLine(@"DCAppAttestService missing");
+        }
+
+        Class dcd = NSClassFromString(@"DCDevice");
+        if (dcd) {
+            Method ds = class_getClassMethod(dcd, NSSelectorFromString(@"isSupported"));
+            if (ds) {
+                method_setImplementation(ds, imp_implementationWithBlock(^BOOL(id me) {
+                    logLine(@"DCDevice isSupported -> YES");
+                    return YES;
+                }));
+            }
+            Method dt = class_getInstanceMethod(dcd, NSSelectorFromString(@"generateTokenWithCompletionHandler:"));
+            if (dt) {
+                method_setImplementation(dt, imp_implementationWithBlock(^(id me, id handler) {
+                    logLine(@"DCDevice generateToken");
+                    if (handler) {
+                        void (^cb)(NSData *, NSError *) = handler;
+                        cb([@"FAKEDEVICETOKEN" dataUsingEncoding:NSUTF8StringEncoding], nil);
+                    }
+                }));
+            }
+            logLine(@"DCDevice hooked");
+        } else {
+            logLine(@"DCDevice missing");
+        }
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"DC exc %@", e.reason]);
+    }
+}
+
 static void setTrustPrefs(void) {
     @try {
         long long ticks = ((long long)time(NULL) + 62135596800LL) * 10000000LL;
@@ -212,6 +278,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
+    hookDeviceCheck();
     setTrustPrefs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
