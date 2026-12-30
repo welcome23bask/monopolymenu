@@ -41,25 +41,22 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          decl = re.compile(r'\b(class|struct|interface|enum)\s+([A-Za-z0-9_`<>.]*(?:Roll|Dice)[A-Za-z0-9_`<>.]*)')
-          targets = []
+          names = ["RollSubResult", "DiceService", "IDiceService", "RollClientActionV2",
+                   "RollExecutedMessage", "RollAction", "DiceResult", "RollResult"]
+          pat = re.compile(r'\b(class|struct|interface|enum)\s+(' + "|".join(names) + r')\b')
+          done = set()
           for i, l in enumerate(lines):
-              m = decl.search(l)
-              if m:
-                  targets.append((i, m.group(2)))
-          print("classes:", len(targets))
-          for i, n in targets[:200]:
-              print("DECL", i, n)
-          want = re.compile(r'(RollClientAction|RollResult|DiceRoll|RollGenerator|RollService|RollModel|RollAction)', re.I)
-          seen = set()
-          for i, n in targets:
-              if want.search(n) and i not in seen:
-                  seen.add(i)
-                  print("=" * 20, n)
-                  k = i
-                  while k < len(lines) and k < i + 120:
-                      print(lines[k][:200])
-                      k += 1
-                  if len(seen) >= 8:
-                      break
+              m = pat.search(l)
+              if not m:
+                  continue
+              if i in done:
+                  continue
+              done.add(i)
+              print("=" * 20, m.group(2), "line", i)
+              k = i
+              end = min(len(lines), i + 120)
+              while k < end:
+                  print(lines[k][:200])
+                  k += 1
+          print("blocks:", len(done))
           EOF
