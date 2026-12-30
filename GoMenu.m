@@ -55,6 +55,20 @@ static void hook_handleReport(void *self, void *response) {
     logLine(@"HandleReportResponse skipped");
 }
 
+static long hook_elapsed(void *self, int kind) {
+    logLine([NSString stringWithFormat:@"ElapsedSinceTrustProven(%d) -> 0", kind]);
+    return 0;
+}
+
+static bool hook_hasReported(void *self) {
+    logLine(@"HasReportedThisSession -> true");
+    return true;
+}
+
+static void hook_report(void *self) {
+    logLine(@"Report() called");
+}
+
 static void *findClass(const char *name) {
     if (!p_get_assemblies || !p_assembly_get_image || !p_image_get_class_count ||
         !p_image_get_class || !p_class_get_name || !p_domain_get) return NULL;
@@ -158,10 +172,18 @@ static void setup(void) {
 
         void *is = findClass("IntegrityService");
         if (!is) return;
-        MethodInfo *m = p_class_get_method_from_name(is, "HandleReportResponse", 1);
-        if (!m) return;
-        *(void **)m = (void *)hook_handleReport;
-        logLine(@"hooked HandleReportResponse");
+
+        MethodInfo *m1 = p_class_get_method_from_name(is, "HandleReportResponse", 1);
+        if (m1) { *(void **)m1 = (void *)hook_handleReport; logLine(@"hooked HandleReportResponse"); }
+
+        MethodInfo *m2 = p_class_get_method_from_name(is, "ElapsedSinceTrustProven", 1);
+        if (m2) { *(void **)m2 = (void *)hook_elapsed; logLine(@"hooked ElapsedSinceTrustProven"); }
+
+        MethodInfo *m3 = p_class_get_method_from_name(is, "get_HasReportedThisSession", 0);
+        if (m3) { *(void **)m3 = (void *)hook_hasReported; logLine(@"hooked HasReportedThisSession"); }
+
+        MethodInfo *m4 = p_class_get_method_from_name(is, "Report", 0);
+        if (m4) { *(void **)m4 = (void *)hook_report; logLine(@"hooked Report"); }
 
         void *k = findClass("RollClientActionV2");
         if (k) {
