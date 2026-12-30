@@ -41,23 +41,21 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          # 1) full IntegrityRequester class
-          for i, l in enumerate(lines):
-              if re.search(r'\bclass\s+IntegrityRequester\b', l):
-                  print("=" * 20, "IntegrityRequester line", i)
-                  k = i
-                  end = min(len(lines), i + 160)
-                  while k < end:
-                      print(lines[k][:200])
-                      k += 1
-                  break
-          print("=" * 20, "methods mentioning Integrity")
+          for want in ["IntegrityService", "IntegrityExecutionBehavior", "IntegrityIosBridge"]:
+              for i, l in enumerate(lines):
+                  if re.search(r'\bclass\s+' + want + r'\b', l):
+                      print("=" * 20, want, "line", i)
+                      k = i
+                      end = min(len(lines), i + 170)
+                      while k < end:
+                          print(lines[k][:200])
+                          k += 1
+                      break
+          print("=" * 20, "lines with PreCommitGameIntegrity / GameIntegrity")
           cnt = 0
-          for i, l in enumerate(lines):
-              if "Integrity" in l and "(" in l and ")" in l and "class " not in l and "//" not in l:
+          for l in lines:
+              if ("PreCommitGameIntegrity" in l or "GameIntegrity" in l or "TrustCheck" in l) and cnt < 60:
                   print(l.strip()[:200])
                   cnt += 1
-                  if cnt > 80:
-                      break
-          print("done", cnt)
+          print("done")
           EOF
