@@ -3,6 +3,8 @@
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
+#import <libkern/OSCacheControl.h>
+#import <time.h>
 #import <string.h>
 
 static NSMutableString *gLog;
@@ -104,7 +106,7 @@ static BOOL patchVA(uintptr_t va, const uint32_t *insns, int count, const char *
         return NO;
     }
     memcpy((void *)va, insns, (size_t)count * 4);
-    __builtin___clear_cache((char *)va, (char *)va + count * 4);
+    sys_icache_invalidate((void *)va, (size_t)count * 4);
     logLine([NSString stringWithFormat:@"patch %s ok", name]);
     return YES;
 }
@@ -130,6 +132,19 @@ static void hookCloudKit(void) {
         logLine(@"CloudKit hooked");
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"CK exc %@", e.reason]);
+    }
+}
+
+static void setTrustPrefs(void) {
+    @try {
+        long long ticks = ((long long)time(NULL) + 62135596800LL) * 10000000LL;
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setObject:@(ticks) forKey:@"WBCS.Int.LastAppSRT"];
+        [ud setObject:@(ticks) forKey:@"WBCS.Int.LastDevSRT"];
+        [ud synchronize];
+        logLine([NSString stringWithFormat:@"set trust prefs ticks=%lld", ticks]);
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"prefs exc %@", e.reason]);
     }
 }
 
@@ -257,9 +272,10 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
+    setTrustPrefs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tt) {
+        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:(NSTimer *tt) {
             if (!gSetupDone) setup();
             if (gSetupDone) [tt invalidate];
         }];
