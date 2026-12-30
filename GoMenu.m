@@ -5,8 +5,6 @@
 #import <mach-o/dyld.h>
 #import <string.h>
 
-extern kern_return_t vm_protect(vm_map_t target_task, vm_address_t address, vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection);
-
 static NSMutableString *gLog;
 
 static void logLine(NSString *s) {
@@ -21,6 +19,7 @@ static void logLine(NSString *s) {
 
 typedef void *Il2CppClass;
 typedef void *MethodInfo;
+typedef kern_return_t (*fn_protect)(vm_map_t, uintptr_t, vm_size_t, boolean_t, vm_prot_t);
 
 static void *(*p_domain_get)(void);
 static void **(*p_get_assemblies)(void *domain, size_t *size);
@@ -30,6 +29,7 @@ static void *(*p_image_get_class)(void *image, int idx);
 static const char *(*p_class_get_name)(void *klass);
 static void *(*p_class_get_method_from_name)(void *klass, const char *name, int args);
 static void (*p_thread_attach)(void *domain);
+static fn_protect p_protect;
 
 static UILabel *gLabel;
 static UIWindow *gWin;
@@ -95,11 +95,12 @@ static BOOL patchVA(uintptr_t va, const uint32_t *insns, int count, const char *
         return NO;
     }
     logLine([NSString stringWithFormat:@"patch %s @ %p orig=%08x %08x", name, (void *)va, orig[0], orig[1]]);
+    if (!p_protect) { logLine(@"no protect fn"); return NO; }
     uintptr_t page = va & ~(uintptr_t)(vm_page_size - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, 0,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t kr = p_protect(mach_task_self(), page, vm_page_size, 0,
+                                 VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
-        logLine([NSString stringWithFormat:@"patch %s vm_protect kr=%d", name, kr]);
+        logLine([NSString stringWithFormat:@"patch %s protect kr=%d", name, kr]);
         return NO;
     }
     memcpy((void *)va, insns, (size_t)count * 4);
@@ -133,6 +134,11 @@ static void hookCloudKit(void) {
 }
 
 static void patchIntegrity(void) {
+    p_protect = (fn_protect)dlsym(RTLD_DEFAULT, "vm_protect");
+    if (!p_protect) p_protect = (fn_protect)dlsym(RTLD_DEFAULT, "mach_vm_protect");
+    logLine([NSString stringWithFormat:@"protect fn=%p", p_protect]);
+    if (!p_protect) return;
+
     uintptr_t slide = unitySlide();
     if (!slide) { logLine(@"no unity slide"); return; }
 
