@@ -1,8 +1,11 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <string.h>
+
+extern kern_return_t vm_protect(vm_map_t target_task, vm_address_t address, vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection);
 
 static NSMutableString *gLog;
 
@@ -33,12 +36,6 @@ static UIWindow *gWin;
 static void (*orig_setRoll)(void *self, void *arr);
 static BOOL gSetupDone;
 
-static void (*orig_supported)(void);
-static void (*orig_requestToken)(void *a, void *b, bool c, void *d, void *e);
-static void (*orig_generateToken)(void *self, void *req, void *handler, bool renew);
-static void (*orig_reportWhenReady)(void *self);
-static void (*orig_postReport)(void *self);
-
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
 }
@@ -55,31 +52,6 @@ static void hook_setRoll(void *self, void *arr) {
         }
     }
     orig_setRoll(self, arr);
-}
-
-static bool hook_supported(void) {
-    logLine(@"isIntegrityCheckSupported called -> true");
-    return true;
-}
-
-static void hook_requestToken(void *a, void *b, bool c, void *d, void *e) {
-    logLine(@"RequestToken called");
-    if (orig_requestToken) orig_requestToken(a, b, c, d, e);
-}
-
-static void hook_generateToken(void *self, void *req, void *handler, bool renew) {
-    logLine([NSString stringWithFormat:@"GenerateToken renew=%d", renew]);
-    if (orig_generateToken) orig_generateToken(self, req, handler, renew);
-}
-
-static void hook_reportWhenReady(void *self) {
-    logLine(@"ReportWhenReady called");
-    if (orig_reportWhenReady) orig_reportWhenReady(self);
-}
-
-static void hook_postReport(void *self) {
-    logLine(@"PostReport called");
-    if (orig_postReport) orig_postReport(self);
 }
 
 static void *findClass(const char *name) {
@@ -99,6 +71,24 @@ static void *findClass(const char *name) {
         }
     }
     return NULL;
+}
+
+static uintptr_t unitySlide(void) {
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "UnityFramework"))
+            return (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+    }
+    return 0;
+}
+
+static void patchVA(uintptr_t va, const uint32_t *insns, int count) {
+    if (!va) return;
+    uintptr_t page = va & ~(uintptr_t)(vm_page_size - 1);
+    vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    memcpy((void *)va, insns, (size_t)count * 4);
+    __builtin___clear_cache((char *)va, (char *)va + count * 4);
 }
 
 static void hookCloudKit(void) {
@@ -125,29 +115,24 @@ static void hookCloudKit(void) {
     }
 }
 
-static void hookIntegrity(void) {
-    @try {
-        Class pv = NSClassFromString(@"AMFIPathValidator_ios");
-        if (pv) {
-            Method m = class_getInstanceMethod(pv, NSSelectorFromString(@"validateWithError:"));
-            if (m) {
-                method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, void *err) {
-                    logLine(@"AMFI validate -> YES");
-                    return YES;
-                }));
-            }
-            Method m2 = class_getInstanceMethod(pv, NSSelectorFromString(@"isValid"));
-            if (m2) {
-                method_setImplementation(m2, imp_implementationWithBlock(^BOOL(id me) {
-                    logLine(@"AMFI isValid -> YES");
-                    return YES;
-                }));
-            }
-        }
-        logLine(@"AMFI hooked");
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"int exc %@", e.reason]);
-    }
+static void patchIntegrity(void) {
+    uintptr_t slide = unitySlide();
+    logLine([NSString stringWithFormat:@"unity slide=%p", (void *)slide]);
+    if (!slide) return;
+
+    // ElapsedSinceTrustProven -> TimeSpan.Zero : mov x0, #0 ; ret
+    uint32_t zero[] = { 0xD2800000, 0xD65F03C0 };
+    // HasReportedThisSession -> true : mov w0, #1 ; ret
+    uint32_t one[] = { 0x52800020, 0xD65F03C0 };
+    // void -> ret
+    uint32_t ret[] = { 0xD65F03C0 };
+
+    patchVA(slide + 0x5FD16BC, zero, 2);   // ElapsedSinceTrustProven
+    patchVA(slide + 0x5FD1D74, one, 2);    // get_HasReportedThisSession
+    patchVA(slide + 0x5FD07A8, ret, 1);    // Report
+    patchVA(slide + 0x5FD1F44, ret, 1);    // PostReport
+    patchVA(slide + 0x5FD2230, ret, 1);    // HandleReportResponse
+    logLine(@"patched IntegrityService methods");
 }
 
 static void setup(void) {
@@ -166,54 +151,12 @@ static void setup(void) {
         if (!dom) return;
         if (p_thread_attach) p_thread_attach(dom);
 
-        void *bridge = findClass("IntegrityIosBridge");
-        logLine([NSString stringWithFormat:@"IntegrityIosBridge=%p", bridge]);
-        if (bridge) {
-            MethodInfo *ms = p_class_get_method_from_name(bridge, "get_IsIntegrityCheckSupported", 0);
-            if (ms) {
-                orig_supported = *(void **)ms;
-                *(void **)ms = (void *)hook_supported;
-                logLine(@"hooked IsIntegrityCheckSupported");
-            } else {
-                logLine(@"IsIntegrityCheckSupported missing");
-            }
-            MethodInfo *mr = p_class_get_method_from_name(bridge, "RequestToken", 5);
-            if (mr) {
-                orig_requestToken = *(void **)mr;
-                *(void **)mr = (void *)hook_requestToken;
-                logLine(@"hooked RequestToken");
-            } else {
-                logLine(@"RequestToken missing");
-            }
-        }
-
-        void *rep = findClass("IntegrityReporterIos");
-        logLine([NSString stringWithFormat:@"IntegrityReporterIos=%p", rep]);
-        if (rep) {
-            MethodInfo *mg = p_class_get_method_from_name(rep, "GenerateToken", 3);
-            if (mg) {
-                orig_generateToken = *(void **)mg;
-                *(void **)mg = (void *)hook_generateToken;
-                logLine(@"hooked GenerateToken");
-            } else {
-                logLine(@"GenerateToken missing");
-            }
-        }
-
-        void *is = findClass("IntegrityService");
-        if (is) {
-            MethodInfo *m1 = p_class_get_method_from_name(is, "ReportWhenReady", 0);
-            if (m1) { orig_reportWhenReady = *(void **)m1; *(void **)m1 = (void *)hook_reportWhenReady; logLine(@"hooked ReportWhenReady"); }
-            MethodInfo *m2 = p_class_get_method_from_name(is, "PostReport", 0);
-            if (m2) { orig_postReport = *(void **)m2; *(void **)m2 = (void *)hook_postReport; logLine(@"hooked PostReport"); }
-        }
-
         void *k = findClass("RollClientActionV2");
         if (k) {
-            MethodInfo *mr2 = p_class_get_method_from_name(k, "set_RollResult", 1);
-            if (mr2) {
-                orig_setRoll = *(void **)mr2;
-                *(void **)mr2 = (void *)hook_setRoll;
+            MethodInfo *mr = p_class_get_method_from_name(k, "set_RollResult", 1);
+            if (mr) {
+                orig_setRoll = *(void **)mr;
+                *(void **)mr = (void *)hook_setRoll;
                 logLine(@"hooked set_RollResult");
             }
         }
@@ -296,13 +239,16 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
-    hookIntegrity();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tt) {
             if (!gSetupDone) setup();
             if (gSetupDone) [tt invalidate];
         }];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        patchIntegrity();
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
