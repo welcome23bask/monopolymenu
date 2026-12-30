@@ -41,20 +41,23 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          pat = re.compile(r'\b(class|struct|interface|enum)\s+(\w*Integrity\w*)')
-          seen = set()
+          # 1) full IntegrityRequester class
           for i, l in enumerate(lines):
-              m = pat.search(l)
-              if not m or i in seen:
-                  continue
-              seen.add(i)
-              print("=" * 20, m.group(2), "line", i)
-              k = i
-              end = min(len(lines), i + 140)
-              while k < end:
-                  print(lines[k][:200])
-                  k += 1
-              if len(seen) >= 12:
+              if re.search(r'\bclass\s+IntegrityRequester\b', l):
+                  print("=" * 20, "IntegrityRequester line", i)
+                  k = i
+                  end = min(len(lines), i + 160)
+                  while k < end:
+                      print(lines[k][:200])
+                      k += 1
                   break
-          print("blocks:", len(seen))
+          print("=" * 20, "methods mentioning Integrity")
+          cnt = 0
+          for i, l in enumerate(lines):
+              if "Integrity" in l and "(" in l and ")" in l and "class " not in l and "//" not in l:
+                  print(l.strip()[:200])
+                  cnt += 1
+                  if cnt > 80:
+                      break
+          print("done", cnt)
           EOF
