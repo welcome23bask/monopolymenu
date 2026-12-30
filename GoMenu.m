@@ -4,7 +4,11 @@
 #import <mach-o/dyld.h>
 #import <string.h>
 
+static NSMutableString *gLog;
+
 static void logLine(NSString *s) {
+    if (!gLog) gLog = [NSMutableString new];
+    [gLog appendFormat:@"%@\n", s];
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
     NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
@@ -124,16 +128,6 @@ static int dumpIntegrity(void) {
     return hits;
 }
 
-static void diagWrite(void) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
-    BOOL w = [[@"hi" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:p atomically:YES];
-    NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:docs error:nil];
-    BOOL has = [items containsObject:@"golog.txt"];
-    logLine([NSString stringWithFormat:@"diag docs=%@ count=%lu has=%d", docs, (unsigned long)items.count, has]);
-    updateLabel([NSString stringWithFormat:@"D%lu G%d W%d", (unsigned long)items.count, has, w]);
-}
-
 static void setup(void) {
     @try {
         p_domain_get = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
@@ -166,6 +160,27 @@ static void setup(void) {
     }
 }
 
+@interface MMBtn : NSObject
+- (void)copyTapped:(id)s;
+@end
+@implementation MMBtn
+- (void)copyTapped:(id)s {
+    UIPasteboard.generalPasteboard.string = gLog ?: @"";
+    updateLabel(@"COPIED");
+}
+@end
+static MMBtn *gBtn;
+
+@interface MMWindow : UIWindow
+@end
+@implementation MMWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if ([v isKindOfClass:UIButton.class]) return v;
+    return nil;
+}
+@end
+
 static UIWindowScene *activeScene(void) {
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (s.activationState == UISceneActivationStateForegroundActive &&
@@ -186,21 +201,30 @@ static void buildOverlay(void) {
                                dispatch_get_main_queue(), ^{ buildOverlay(); });
             return;
         }
-        gWin = [[UIWindow alloc] initWithWindowScene:sc];
+        gWin = [[MMWindow alloc] initWithWindowScene:sc];
         gWin.windowLevel = UIWindowLevelAlert + 102;
         gWin.backgroundColor = UIColor.clearColor;
-        gWin.frame = CGRectMake(0, 0, 320, 60);
+        gWin.frame = CGRectMake(0, 0, 320, 44);
         gWin.rootViewController = [UIViewController new];
-        gWin.rootViewController.view.userInteractionEnabled = NO;
         gWin.hidden = NO;
 
-        gLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 320, 60)];
+        gLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 240, 44)];
         gLabel.text = @"NEXT ROLL: -";
         gLabel.textColor = UIColor.greenColor;
-        gLabel.font = [UIFont boldSystemFontOfSize:22];
+        gLabel.font = [UIFont boldSystemFontOfSize:20];
         gLabel.textAlignment = NSTextAlignmentCenter;
         gLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
         [gWin.rootViewController.view addSubview:gLabel];
+
+        gBtn = [MMBtn new];
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.frame = CGRectMake(240, 0, 80, 44);
+        [b setTitle:@"COPY" forState:UIControlStateNormal];
+        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
+        [b addTarget:gBtn action:@selector(copyTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [gWin.rootViewController.view addSubview:b];
+
         logLine(@"overlay built");
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"overlay exc %@", e.reason]);
@@ -219,6 +243,4 @@ __attribute__((constructor)) static void start(void) {
         setup();
         buildOverlay();
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ diagWrite(); });
 }
