@@ -26,7 +26,6 @@ static void (*p_thread_attach)(void *domain);
 static UILabel *gLabel;
 static UIWindow *gWin;
 static void (*orig_setRoll)(void *self, void *arr);
-static volatile int gHooked;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
@@ -65,6 +64,31 @@ static void *findClass(const char *name) {
     return NULL;
 }
 
+static void hookCloudKit(void) {
+    @try {
+        Class ck = NSClassFromString(@"CKContainer");
+        if (!ck) { logLine(@"CKContainer missing"); return; }
+
+        Method m = class_getClassMethod(ck, NSSelectorFromString(@"defaultContainer"));
+        if (m) {
+            method_setImplementation(m, imp_implementationWithBlock(^id(id self) {
+                logLine(@"CK defaultContainer -> nil");
+                return nil;
+            }));
+        }
+        Method m2 = class_getClassMethod(ck, NSSelectorFromString(@"containerWithIdentifier:"));
+        if (m2) {
+            method_setImplementation(m2, imp_implementationWithBlock(^id(id self, id ident) {
+                logLine([NSString stringWithFormat:@"CK containerWithIdentifier %@ -> nil", ident]);
+                return nil;
+            }));
+        }
+        logLine(@"CloudKit hooked");
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"CK exc %@", e.reason]);
+    }
+}
+
 static void setup(void) {
     @try {
         p_domain_get = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
@@ -96,7 +120,6 @@ static void setup(void) {
 
         orig_setRoll = *(void **)m;
         *(void **)m = (void *)hook_setRoll;
-        gHooked = 1;
         logLine(@"hooked set_RollResult");
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"exc %@", e.reason]);
@@ -145,6 +168,7 @@ static void buildOverlay(void) {
 }
 
 __attribute__((constructor)) static void start(void) {
+    hookCloudKit();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         logLine(@"start");
