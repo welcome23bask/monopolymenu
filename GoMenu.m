@@ -31,6 +31,7 @@ static void (*p_thread_attach)(void *domain);
 static UILabel *gLabel;
 static UIWindow *gWin;
 static void (*orig_setRoll)(void *self, void *arr);
+static BOOL gSetupDone;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
@@ -150,33 +151,28 @@ static void setup(void) {
         p_class_get_method_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
         p_thread_attach = dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
 
-        if (!p_domain_get || !p_class_get_method_from_name) { logLine(@"missing core syms"); return; }
-
+        if (!p_domain_get || !p_class_get_method_from_name) return;
         void *dom = p_domain_get();
+        if (!dom) return;
         if (p_thread_attach) p_thread_attach(dom);
 
+        void *is = findClass("IntegrityService");
+        if (!is) return;
+        MethodInfo *m = p_class_get_method_from_name(is, "HandleReportResponse", 1);
+        if (!m) return;
+        *(void **)m = (void *)hook_handleReport;
+        logLine(@"hooked HandleReportResponse");
+
         void *k = findClass("RollClientActionV2");
-        logLine([NSString stringWithFormat:@"class=%p", k]);
         if (k) {
-            MethodInfo *m = p_class_get_method_from_name(k, "set_RollResult", 1);
-            if (m) {
-                orig_setRoll = *(void **)m;
-                *(void **)m = (void *)hook_setRoll;
+            MethodInfo *mr = p_class_get_method_from_name(k, "set_RollResult", 1);
+            if (mr) {
+                orig_setRoll = *(void **)mr;
+                *(void **)mr = (void *)hook_setRoll;
                 logLine(@"hooked set_RollResult");
             }
         }
-
-        void *is = findClass("IntegrityService");
-        logLine([NSString stringWithFormat:@"IntegrityService=%p", is]);
-        if (is) {
-            MethodInfo *m = p_class_get_method_from_name(is, "HandleReportResponse", 1);
-            if (m) {
-                *(void **)m = (void *)hook_handleReport;
-                logLine(@"hooked HandleReportResponse");
-            } else {
-                logLine(@"HandleReportResponse missing");
-            }
-        }
+        gSetupDone = YES;
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"exc %@", e.reason]);
     }
@@ -256,9 +252,13 @@ static void buildOverlay(void) {
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
     hookIntegrity();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        setup();
-        buildOverlay();
+        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tt) {
+            if (!gSetupDone) setup();
+            if (gSetupDone) [tt invalidate];
+        }];
     });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ buildOverlay(); });
 }
