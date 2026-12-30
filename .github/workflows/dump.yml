@@ -1,0 +1,50 @@
+name: dump
+on: [workflow_dispatch]
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+      - name: get ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download clean -p '*.ipa' -D .
+      - name: unpack
+        run: |
+          mkdir work
+          cd work
+          unzip -q ../*.ipa
+          cd ..
+      - name: get dumper
+        run: |
+          git clone --depth 1 https://github.com/Doppelglower/Il2CppDumper
+          cd Il2CppDumper
+          dotnet build -c Release
+      - name: dump
+        run: |
+          APP=$(ls -d "$PWD"/work/Payload/*.app)
+          BIN="$APP/Frameworks/UnityFramework.framework/UnityFramework"
+          META=$(find "$APP" -name global-metadata.dat | head -1)
+          DLL=$(find Il2CppDumper -name Il2CppDumper.dll -path '*bin/Release*' | head -1)
+          OUTDIR="$(dirname "$DLL")"
+          dotnet "$DLL" "$BIN" "$META" "$OUTDIR" > log.txt 2>&1 || true
+          echo "$OUTDIR" > outdir.txt
+          tail -5 log.txt
+      - name: grep
+        run: |
+          OUTDIR=$(cat outdir.txt)
+          python3 - "$OUTDIR/dump.cs" <<'EOF'
+          import re, sys
+          lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
+          print("dump.cs lines:", len(lines))
+          pat = re.compile(r'(dice|roll|random|rng)', re.I)
+          hits = [l for l in lines if pat.search(l)]
+          print("matches:", len(hits))
+          for l in hits[:120]:
+              print(l.strip()[:200])
+          EOF
