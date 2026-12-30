@@ -77,18 +77,35 @@ static uintptr_t unitySlide(void) {
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *nm = _dyld_get_image_name(i);
-        if (nm && strstr(nm, "UnityFramework"))
-            return (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+        if (nm && strstr(nm, "UnityFramework")) {
+            uintptr_t hdr = (uintptr_t)_dyld_get_image_header(i);
+            uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+            logLine([NSString stringWithFormat:@"img %s hdr=%p slide=%p", nm, (void *)hdr, (void *)slide]);
+            return slide;
+        }
     }
     return 0;
 }
 
-static void patchVA(uintptr_t va, const uint32_t *insns, int count) {
-    if (!va) return;
+static BOOL patchVA(uintptr_t va, const uint32_t *insns, int count, const char *name) {
+    uint32_t orig[2] = {0, 0};
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)va, 8, (vm_address_t)orig, &got) != KERN_SUCCESS || got < 4) {
+        logLine([NSString stringWithFormat:@"patch %s unreadable at %p", name, (void *)va]);
+        return NO;
+    }
+    logLine([NSString stringWithFormat:@"patch %s @ %p orig=%08x %08x", name, (void *)va, orig[0], orig[1]]);
     uintptr_t page = va & ~(uintptr_t)(vm_page_size - 1);
-    vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, 0,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        logLine([NSString stringWithFormat:@"patch %s vm_protect kr=%d", name, kr]);
+        return NO;
+    }
     memcpy((void *)va, insns, (size_t)count * 4);
     __builtin___clear_cache((char *)va, (char *)va + count * 4);
+    logLine([NSString stringWithFormat:@"patch %s ok", name]);
+    return YES;
 }
 
 static void hookCloudKit(void) {
@@ -117,22 +134,17 @@ static void hookCloudKit(void) {
 
 static void patchIntegrity(void) {
     uintptr_t slide = unitySlide();
-    logLine([NSString stringWithFormat:@"unity slide=%p", (void *)slide]);
-    if (!slide) return;
+    if (!slide) { logLine(@"no unity slide"); return; }
 
-    // ElapsedSinceTrustProven -> TimeSpan.Zero : mov x0, #0 ; ret
-    uint32_t zero[] = { 0xD2800000, 0xD65F03C0 };
-    // HasReportedThisSession -> true : mov w0, #1 ; ret
-    uint32_t one[] = { 0x52800020, 0xD65F03C0 };
-    // void -> ret
-    uint32_t ret[] = { 0xD65F03C0 };
+    uint32_t zero[] = { 0xD2800000, 0xD65F03C0 }; // mov x0, #0 ; ret
+    uint32_t one[]  = { 0x52800020, 0xD65F03C0 }; // mov w0, #1 ; ret
+    uint32_t ret[]  = { 0xD65F03C0 };              // ret
 
-    patchVA(slide + 0x5FD16BC, zero, 2);   // ElapsedSinceTrustProven
-    patchVA(slide + 0x5FD1D74, one, 2);    // get_HasReportedThisSession
-    patchVA(slide + 0x5FD07A8, ret, 1);    // Report
-    patchVA(slide + 0x5FD1F44, ret, 1);    // PostReport
-    patchVA(slide + 0x5FD2230, ret, 1);    // HandleReportResponse
-    logLine(@"patched IntegrityService methods");
+    patchVA(slide + 0x5FD16BC, zero, 2, "ElapsedSinceTrustProven");
+    patchVA(slide + 0x5FD1D74, one, 2, "HasReportedThisSession");
+    patchVA(slide + 0x5FD07A8, ret, 1, "Report");
+    patchVA(slide + 0x5FD1F44, ret, 1, "PostReport");
+    patchVA(slide + 0x5FD2230, ret, 1, "HandleReportResponse");
 }
 
 static void setup(void) {
@@ -247,9 +259,7 @@ __attribute__((constructor)) static void start(void) {
         }];
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        patchIntegrity();
-    });
+                   dispatch_get_main_queue(), ^{ patchIntegrity(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
 }
