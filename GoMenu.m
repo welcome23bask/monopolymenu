@@ -6,7 +6,7 @@
 
 static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *p = [docs stringByAppendingPathComponent:@"go.log"];
+    NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
     NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
     if (old.length > 12000) old = [old substringFromIndex:old.length - 12000];
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -89,7 +89,8 @@ static void hookCloudKit(void) {
     }
 }
 
-static void dumpIntegrity(void) {
+static int dumpIntegrity(void) {
+    int hits = 0;
     @try {
         uint32_t n = _dyld_image_count();
         for (uint32_t i = 0; i < n; i++) {
@@ -99,11 +100,10 @@ static void dumpIntegrity(void) {
                 logLine([NSString stringWithFormat:@"IMG %s", nm]);
         }
         int total = objc_getClassList(NULL, 0);
-        if (total <= 0) return;
+        if (total <= 0) return 0;
         __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * total);
-        if (!cls) return;
+        if (!cls) return 0;
         total = objc_getClassList(cls, total);
-        int hits = 0;
         for (int i = 0; i < total; i++) {
             const char *img = class_getImageName(cls[i]);
             if (!img) continue;
@@ -124,11 +124,12 @@ static void dumpIntegrity(void) {
                 if (hits > 14) break;
             }
         }
-        logLine([NSString stringWithFormat:@"integrity classes=%d", hits]);
         free((void *)cls);
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"integrity exc %@", e.reason]);
     }
+    logLine([NSString stringWithFormat:@"integrity classes=%d", hits]);
+    return hits;
 }
 
 static void setup(void) {
@@ -212,7 +213,10 @@ static void buildOverlay(void) {
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ dumpIntegrity(); });
+                   dispatch_get_main_queue(), ^{
+        int n = dumpIntegrity();
+        updateLabel([NSString stringWithFormat:@"INT %d", n]);
+    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         logLine(@"start");
