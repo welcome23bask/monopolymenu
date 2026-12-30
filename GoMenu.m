@@ -33,6 +33,12 @@ static UIWindow *gWin;
 static void (*orig_setRoll)(void *self, void *arr);
 static BOOL gSetupDone;
 
+static void (*orig_supported)(void);
+static void (*orig_requestToken)(void *a, void *b, bool c, void *d, void *e);
+static void (*orig_generateToken)(void *self, void *req, void *handler, bool renew);
+static void (*orig_reportWhenReady)(void *self);
+static void (*orig_postReport)(void *self);
+
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
 }
@@ -51,22 +57,29 @@ static void hook_setRoll(void *self, void *arr) {
     orig_setRoll(self, arr);
 }
 
-static void hook_handleReport(void *self, void *response) {
-    logLine(@"HandleReportResponse skipped");
-}
-
-static long hook_elapsed(void *self, int kind) {
-    logLine([NSString stringWithFormat:@"ElapsedSinceTrustProven(%d) -> 0", kind]);
-    return 0;
-}
-
-static bool hook_hasReported(void *self) {
-    logLine(@"HasReportedThisSession -> true");
+static bool hook_supported(void) {
+    logLine(@"isIntegrityCheckSupported called -> true");
     return true;
 }
 
-static void hook_report(void *self) {
-    logLine(@"Report() called");
+static void hook_requestToken(void *a, void *b, bool c, void *d, void *e) {
+    logLine(@"RequestToken called");
+    if (orig_requestToken) orig_requestToken(a, b, c, d, e);
+}
+
+static void hook_generateToken(void *self, void *req, void *handler, bool renew) {
+    logLine([NSString stringWithFormat:@"GenerateToken renew=%d", renew]);
+    if (orig_generateToken) orig_generateToken(self, req, handler, renew);
+}
+
+static void hook_reportWhenReady(void *self) {
+    logLine(@"ReportWhenReady called");
+    if (orig_reportWhenReady) orig_reportWhenReady(self);
+}
+
+static void hook_postReport(void *self) {
+    logLine(@"PostReport called");
+    if (orig_postReport) orig_postReport(self);
 }
 
 static void *findClass(const char *name) {
@@ -132,23 +145,6 @@ static void hookIntegrity(void) {
             }
         }
         logLine(@"AMFI hooked");
-
-        Class vm = NSClassFromString(@"ValidationMetrics");
-        if (vm) {
-            Method m = class_getClassMethod(vm, NSSelectorFromString(@"dispatchMetrics:"));
-            if (m) {
-                method_setImplementation(m, imp_implementationWithBlock(^(id me, id metrics) {
-                    logLine(@"ValidationMetrics dispatch blocked");
-                }));
-            }
-            Method m2 = class_getClassMethod(vm, NSSelectorFromString(@"sendSHA1CodeDirectoryMetricWithFilename:withSigningID:withCDHash:withTeamID:withBundleID:withVersion:withIsApple:withSigningYear:withExecutableFormat:withHasRestrictedEntitlements:"));
-            if (m2) {
-                method_setImplementation(m2, imp_implementationWithBlock(^(id me, id a1, id a2, id a3, id a4, id a5, id a6, id a7, id a8, id a9, id a10) {
-                    logLine(@"ValidationMetrics SHA1 metric blocked");
-                }));
-            }
-        }
-        logLine(@"ValidationMetrics hooked");
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"int exc %@", e.reason]);
     }
@@ -170,27 +166,54 @@ static void setup(void) {
         if (!dom) return;
         if (p_thread_attach) p_thread_attach(dom);
 
+        void *bridge = findClass("IntegrityIosBridge");
+        logLine([NSString stringWithFormat:@"IntegrityIosBridge=%p", bridge]);
+        if (bridge) {
+            MethodInfo *ms = p_class_get_method_from_name(bridge, "get_IsIntegrityCheckSupported", 0);
+            if (ms) {
+                orig_supported = *(void **)ms;
+                *(void **)ms = (void *)hook_supported;
+                logLine(@"hooked IsIntegrityCheckSupported");
+            } else {
+                logLine(@"IsIntegrityCheckSupported missing");
+            }
+            MethodInfo *mr = p_class_get_method_from_name(bridge, "RequestToken", 5);
+            if (mr) {
+                orig_requestToken = *(void **)mr;
+                *(void **)mr = (void *)hook_requestToken;
+                logLine(@"hooked RequestToken");
+            } else {
+                logLine(@"RequestToken missing");
+            }
+        }
+
+        void *rep = findClass("IntegrityReporterIos");
+        logLine([NSString stringWithFormat:@"IntegrityReporterIos=%p", rep]);
+        if (rep) {
+            MethodInfo *mg = p_class_get_method_from_name(rep, "GenerateToken", 3);
+            if (mg) {
+                orig_generateToken = *(void **)mg;
+                *(void **)mg = (void *)hook_generateToken;
+                logLine(@"hooked GenerateToken");
+            } else {
+                logLine(@"GenerateToken missing");
+            }
+        }
+
         void *is = findClass("IntegrityService");
-        if (!is) return;
-
-        MethodInfo *m1 = p_class_get_method_from_name(is, "HandleReportResponse", 1);
-        if (m1) { *(void **)m1 = (void *)hook_handleReport; logLine(@"hooked HandleReportResponse"); }
-
-        MethodInfo *m2 = p_class_get_method_from_name(is, "ElapsedSinceTrustProven", 1);
-        if (m2) { *(void **)m2 = (void *)hook_elapsed; logLine(@"hooked ElapsedSinceTrustProven"); }
-
-        MethodInfo *m3 = p_class_get_method_from_name(is, "get_HasReportedThisSession", 0);
-        if (m3) { *(void **)m3 = (void *)hook_hasReported; logLine(@"hooked HasReportedThisSession"); }
-
-        MethodInfo *m4 = p_class_get_method_from_name(is, "Report", 0);
-        if (m4) { *(void **)m4 = (void *)hook_report; logLine(@"hooked Report"); }
+        if (is) {
+            MethodInfo *m1 = p_class_get_method_from_name(is, "ReportWhenReady", 0);
+            if (m1) { orig_reportWhenReady = *(void **)m1; *(void **)m1 = (void *)hook_reportWhenReady; logLine(@"hooked ReportWhenReady"); }
+            MethodInfo *m2 = p_class_get_method_from_name(is, "PostReport", 0);
+            if (m2) { orig_postReport = *(void **)m2; *(void **)m2 = (void *)hook_postReport; logLine(@"hooked PostReport"); }
+        }
 
         void *k = findClass("RollClientActionV2");
         if (k) {
-            MethodInfo *mr = p_class_get_method_from_name(k, "set_RollResult", 1);
-            if (mr) {
-                orig_setRoll = *(void **)mr;
-                *(void **)mr = (void *)hook_setRoll;
+            MethodInfo *mr2 = p_class_get_method_from_name(k, "set_RollResult", 1);
+            if (mr2) {
+                orig_setRoll = *(void **)mr2;
+                *(void **)mr2 = (void *)hook_setRoll;
                 logLine(@"hooked set_RollResult");
             }
         }
