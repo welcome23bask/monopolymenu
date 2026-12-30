@@ -1,9 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
-#import <mach/mach.h>
 #import <mach-o/dyld.h>
-#import <libkern/OSCacheControl.h>
 #import <time.h>
 #import <string.h>
 
@@ -21,7 +19,6 @@ static void logLine(NSString *s) {
 
 typedef void *Il2CppClass;
 typedef void *MethodInfo;
-typedef kern_return_t (*fn_protect)(vm_map_t, uintptr_t, vm_size_t, boolean_t, vm_prot_t);
 
 static void *(*p_domain_get)(void);
 static void **(*p_get_assemblies)(void *domain, size_t *size);
@@ -31,7 +28,6 @@ static void *(*p_image_get_class)(void *image, int idx);
 static const char *(*p_class_get_name)(void *klass);
 static void *(*p_class_get_method_from_name)(void *klass, const char *name, int args);
 static void (*p_thread_attach)(void *domain);
-static fn_protect p_protect;
 
 static UILabel *gLabel;
 static UIWindow *gWin;
@@ -75,42 +71,6 @@ static void *findClass(const char *name) {
     return NULL;
 }
 
-static uintptr_t unitySlide(void) {
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (nm && strstr(nm, "UnityFramework")) {
-            uintptr_t hdr = (uintptr_t)_dyld_get_image_header(i);
-            uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
-            logLine([NSString stringWithFormat:@"img %s hdr=%p slide=%p", nm, (void *)hdr, (void *)slide]);
-            return slide;
-        }
-    }
-    return 0;
-}
-
-static BOOL patchVA(uintptr_t va, const uint32_t *insns, int count, const char *name) {
-    uint32_t orig[2] = {0, 0};
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), (vm_address_t)va, 8, (vm_address_t)orig, &got) != KERN_SUCCESS || got < 4) {
-        logLine([NSString stringWithFormat:@"patch %s unreadable at %p", name, (void *)va]);
-        return NO;
-    }
-    logLine([NSString stringWithFormat:@"patch %s @ %p orig=%08x %08x", name, (void *)va, orig[0], orig[1]]);
-    if (!p_protect) { logLine(@"no protect fn"); return NO; }
-    uintptr_t page = va & ~(uintptr_t)(vm_page_size - 1);
-    kern_return_t kr = p_protect(mach_task_self(), page, vm_page_size, 0,
-                                 VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        logLine([NSString stringWithFormat:@"patch %s protect kr=%d", name, kr]);
-        return NO;
-    }
-    memcpy((void *)va, insns, (size_t)count * 4);
-    sys_icache_invalidate((void *)va, (size_t)count * 4);
-    logLine([NSString stringWithFormat:@"patch %s ok", name]);
-    return YES;
-}
-
 static void hookCloudKit(void) {
     @try {
         Class ck = NSClassFromString(@"CKContainer");
@@ -146,26 +106,6 @@ static void setTrustPrefs(void) {
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"prefs exc %@", e.reason]);
     }
-}
-
-static void patchIntegrity(void) {
-    p_protect = (fn_protect)dlsym(RTLD_DEFAULT, "vm_protect");
-    if (!p_protect) p_protect = (fn_protect)dlsym(RTLD_DEFAULT, "mach_vm_protect");
-    logLine([NSString stringWithFormat:@"protect fn=%p", p_protect]);
-    if (!p_protect) return;
-
-    uintptr_t slide = unitySlide();
-    if (!slide) { logLine(@"no unity slide"); return; }
-
-    uint32_t zero[] = { 0xD2800000, 0xD65F03C0 }; // mov x0, #0 ; ret
-    uint32_t one[]  = { 0x52800020, 0xD65F03C0 }; // mov w0, #1 ; ret
-    uint32_t ret[]  = { 0xD65F03C0 };              // ret
-
-    patchVA(slide + 0x5FD16BC, zero, 2, "ElapsedSinceTrustProven");
-    patchVA(slide + 0x5FD1D74, one, 2, "HasReportedThisSession");
-    patchVA(slide + 0x5FD07A8, ret, 1, "Report");
-    patchVA(slide + 0x5FD1F44, ret, 1, "PostReport");
-    patchVA(slide + 0x5FD2230, ret, 1, "HandleReportResponse");
 }
 
 static void setup(void) {
@@ -281,7 +221,7 @@ __attribute__((constructor)) static void start(void) {
         }];
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ patchIntegrity(); });
+                   dispatch_get_main_queue(), ^{ setTrustPrefs(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
 }
