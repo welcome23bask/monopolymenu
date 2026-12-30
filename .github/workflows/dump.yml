@@ -41,22 +41,20 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          names = ["RollSubResult", "DiceService", "IDiceService", "RollClientActionV2",
-                   "RollExecutedMessage", "RollAction", "DiceResult", "RollResult"]
-          pat = re.compile(r'\b(class|struct|interface|enum)\s+(' + "|".join(names) + r')\b')
-          done = set()
+          pat = re.compile(r'\b(class|struct|interface|enum)\s+(\w*Integrity\w*)')
+          seen = set()
           for i, l in enumerate(lines):
               m = pat.search(l)
-              if not m:
+              if not m or i in seen:
                   continue
-              if i in done:
-                  continue
-              done.add(i)
+              seen.add(i)
               print("=" * 20, m.group(2), "line", i)
               k = i
-              end = min(len(lines), i + 120)
+              end = min(len(lines), i + 140)
               while k < end:
                   print(lines[k][:200])
                   k += 1
-          print("blocks:", len(done))
+              if len(seen) >= 12:
+                  break
+          print("blocks:", len(seen))
           EOF
