@@ -93,39 +93,44 @@ static void hookCloudKit(void) {
     }
 }
 
-static int dumpIntegrity(void) {
-    int hits = 0;
+static void hookIntegrity(void) {
     @try {
-        int total = objc_getClassList(NULL, 0);
-        if (total <= 0) return 0;
-        __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * total);
-        if (!cls) return 0;
-        total = objc_getClassList(cls, total);
-        for (int i = 0; i < total; i++) {
-            const char *img = class_getImageName(cls[i]);
-            if (!img) continue;
-            if (strstr(img, "withbuddies") || strstr(img, "Playgami") ||
-                strstr(img, "integrity") || strstr(img, "Integrity")) {
-                logLine([NSString stringWithFormat:@"CLS %s", class_getName(cls[i])]);
-                unsigned int mn = 0;
-                Method *ms = class_copyMethodList(cls[i], &mn);
-                for (unsigned int j = 0; j < mn && j < 20; j++)
-                    logLine([NSString stringWithFormat:@"  - %@", NSStringFromSelector(method_getName(ms[j]))]);
-                free(ms);
-                Class mc = object_getClass(cls[i]);
-                ms = class_copyMethodList(mc, &mn);
-                for (unsigned int j = 0; j < mn && j < 20; j++)
-                    logLine([NSString stringWithFormat:@"  + %@", NSStringFromSelector(method_getName(ms[j]))]);
-                free(ms);
-                hits++;
-                if (hits > 14) break;
+        Class pv = NSClassFromString(@"AMFIPathValidator_ios");
+        if (pv) {
+            Method m = class_getInstanceMethod(pv, NSSelectorFromString(@"validateWithError:"));
+            if (m) {
+                method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, void *err) {
+                    logLine(@"AMFI validate -> YES");
+                    return YES;
+                }));
+                logLine(@"hooked validateWithError");
             }
+            Method m2 = class_getInstanceMethod(pv, NSSelectorFromString(@"isValid"));
+            if (m2) {
+                method_setImplementation(m2, imp_implementationWithBlock(^BOOL(id me) {
+                    return YES;
+                }));
+                logLine(@"hooked isValid");
+            }
+        } else {
+            logLine(@"AMFIPathValidator_ios missing");
         }
-        free((void *)cls);
+
+        Class vm = NSClassFromString(@"ValidationMetrics");
+        if (vm) {
+            Method m = class_getClassMethod(vm, NSSelectorFromString(@"dispatchMetrics:"));
+            if (m) {
+                method_setImplementation(m, imp_implementationWithBlock(^(id me, id metrics) {
+                    logLine(@"ValidationMetrics dispatch blocked");
+                }));
+                logLine(@"hooked dispatchMetrics");
+            }
+        } else {
+            logLine(@"ValidationMetrics missing");
+        }
     } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"integrity exc %@", e.reason]);
+        logLine([NSString stringWithFormat:@"int exc %@", e.reason]);
     }
-    return hits;
 }
 
 static void setup(void) {
@@ -233,6 +238,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
+    hookIntegrity();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         int n = dumpIntegrity();
