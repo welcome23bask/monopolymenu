@@ -275,7 +275,7 @@ __attribute__((constructor)) static void start(void) {
     setTrustPrefs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:(NSTimer *tt) {
+        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tt) {
             if (!gSetupDone) setup();
             if (gSetupDone) [tt invalidate];
         }];
