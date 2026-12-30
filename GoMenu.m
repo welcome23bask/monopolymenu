@@ -50,14 +50,8 @@ static void hook_setRoll(void *self, void *arr) {
     orig_setRoll(self, arr);
 }
 
-static bool hook_getAppTrusted(void *self) {
-    logLine(@"IsAppTrusted -> true");
-    return true;
-}
-
-static bool hook_getDeviceTrusted(void *self) {
-    logLine(@"IsDeviceTrusted -> true");
-    return true;
+static void hook_handleReport(void *self, void *response) {
+    logLine(@"HandleReportResponse skipped");
 }
 
 static void *findClass(const char *name) {
@@ -113,7 +107,6 @@ static void hookIntegrity(void) {
                     logLine(@"AMFI validate -> YES");
                     return YES;
                 }));
-                logLine(@"hooked validateWithError");
             }
             Method m2 = class_getInstanceMethod(pv, NSSelectorFromString(@"isValid"));
             if (m2) {
@@ -121,11 +114,9 @@ static void hookIntegrity(void) {
                     logLine(@"AMFI isValid -> YES");
                     return YES;
                 }));
-                logLine(@"hooked isValid");
             }
-        } else {
-            logLine(@"AMFIPathValidator_ios missing");
         }
+        logLine(@"AMFI hooked");
 
         Class vm = NSClassFromString(@"ValidationMetrics");
         if (vm) {
@@ -134,20 +125,15 @@ static void hookIntegrity(void) {
                 method_setImplementation(m, imp_implementationWithBlock(^(id me, id metrics) {
                     logLine(@"ValidationMetrics dispatch blocked");
                 }));
-                logLine(@"hooked dispatchMetrics");
             }
             Method m2 = class_getClassMethod(vm, NSSelectorFromString(@"sendSHA1CodeDirectoryMetricWithFilename:withSigningID:withCDHash:withTeamID:withBundleID:withVersion:withIsApple:withSigningYear:withExecutableFormat:withHasRestrictedEntitlements:"));
             if (m2) {
                 method_setImplementation(m2, imp_implementationWithBlock(^(id me, id a1, id a2, id a3, id a4, id a5, id a6, id a7, id a8, id a9, id a10) {
                     logLine(@"ValidationMetrics SHA1 metric blocked");
                 }));
-                logLine(@"hooked sendSHA1 metric");
-            } else {
-                logLine(@"sendSHA1 metric missing");
             }
-        } else {
-            logLine(@"ValidationMetrics missing");
         }
+        logLine(@"ValidationMetrics hooked");
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"int exc %@", e.reason]);
     }
@@ -173,7 +159,6 @@ static void setup(void) {
         logLine([NSString stringWithFormat:@"class=%p", k]);
         if (k) {
             MethodInfo *m = p_class_get_method_from_name(k, "set_RollResult", 1);
-            logLine([NSString stringWithFormat:@"method=%p", m]);
             if (m) {
                 orig_setRoll = *(void **)m;
                 *(void **)m = (void *)hook_setRoll;
@@ -181,18 +166,15 @@ static void setup(void) {
             }
         }
 
-        void *ir = findClass("IntegrityReportResponse");
-        logLine([NSString stringWithFormat:@"IntegrityReportResponse=%p", ir]);
-        if (ir) {
-            MethodInfo *ma = p_class_get_method_from_name(ir, "get_IsAppTrusted", 0);
-            if (ma) {
-                *(void **)ma = (void *)hook_getAppTrusted;
-                logLine(@"hooked get_IsAppTrusted");
-            }
-            MethodInfo *md = p_class_get_method_from_name(ir, "get_IsDeviceTrusted", 0);
-            if (md) {
-                *(void **)md = (void *)hook_getDeviceTrusted;
-                logLine(@"hooked get_IsDeviceTrusted");
+        void *is = findClass("IntegrityService");
+        logLine([NSString stringWithFormat:@"IntegrityService=%p", is]);
+        if (is) {
+            MethodInfo *m = p_class_get_method_from_name(is, "HandleReportResponse", 1);
+            if (m) {
+                *(void **)m = (void *)hook_handleReport;
+                logLine(@"hooked HandleReportResponse");
+            } else {
+                logLine(@"HandleReportResponse missing");
             }
         }
     } @catch (NSException *e) {
