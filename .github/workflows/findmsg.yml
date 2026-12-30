@@ -1,0 +1,46 @@
+name: findmsg
+on: [workflow_dispatch]
+jobs:
+  findmsg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: get ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download clean -p '*.ipa' -D .
+      - name: unpack
+        run: |
+          mkdir work
+          cd work
+          unzip -q ../*.ipa
+          cd ..
+      - name: grep
+        run: |
+          python3 - <<'EOF'
+          import os
+          needles = [b"fair play", b"Fair Play", b"reinstall from your App Store",
+                     b"can't be used to play", b"jailbreak", b"Jailbreak",
+                     b"developerMode", b"developer mode", b"isAppStoreReceipt",
+                     b"App Attest", b"appattest", b"integrity", b"Integrity"]
+          for root, dirs, files in os.walk("work/Payload"):
+              for f in files:
+                  p = os.path.join(root, f)
+                  try:
+                      d = open(p, "rb").read()
+                  except Exception:
+                      continue
+                  for nd in needles:
+                      start = 0
+                      shown = 0
+                      while shown < 2:
+                          i = d.find(nd, start)
+                          if i < 0:
+                              break
+                          s = d[max(0, i - 90):i + 170]
+                          s = "".join(chr(c) if 32 <= c < 127 else "." for c in s)
+                          print("%s | %s | %s" % (p.replace("work/Payload/", ""), nd.decode(), s))
+                          shown += 1
+                          start = i + 1
+          print("done")
+          EOF
