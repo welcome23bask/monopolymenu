@@ -13,7 +13,6 @@
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
-static NSMutableArray *gRecent;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -22,7 +21,6 @@ static void logInit(void) {
     [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
     [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
-    gRecent = [NSMutableArray new];
 }
 
 static void logLine(NSString *s) {
@@ -54,85 +52,63 @@ static void updateStat(NSString *t, UIColor *c) {
     });
 }
 
-static NSString *hexBytes(const void *buf, size_t n) {
-    const uint8_t *b = (const uint8_t *)buf;
-    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
-    for (size_t i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
-    return s;
+static NSString *clip(NSString *s, NSUInteger n) {
+    if (!s) return @"(nil)";
+    if (s.length <= n) return s;
+    return [[s substringToIndex:n] stringByAppendingString:@"…"];
 }
 
-static void diffData(NSData *a, NSData *b, NSString *name, NSString *prevName) {
-    const uint8_t *pa = a.bytes, *pb = b.bytes;
-    NSUInteger n = MIN(a.length, b.length);
-    int total = 0;
-    NSMutableString *s = [NSMutableString string];
-    for (NSUInteger i = 0; i < n; i++) {
-        if (pa[i] != pb[i]) {
-            total++;
-            if (total <= 100) [s appendFormat:@"%lu:%02x>%02x ", (unsigned long)i, pa[i], pb[i]];
+#pragma mark - state dump
+
+static void dumpDefaults(void) {
+    @try {
+        NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+        logLine([NSString stringWithFormat:@"DEFAULTS count=%lu", (unsigned long)d.count]);
+        NSArray *keys = [d.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in keys) {
+            id v = d[k];
+            NSString *vs = [v description];
+            logLine([NSString stringWithFormat:@"DEF %@ = %@", k, clip(vs, 200)]);
         }
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"DEFAULTS exc %@", e.reason]);
     }
-    logLine([NSString stringWithFormat:@"CADIFF %@ vs %@ size=%lu/%lu total=%d %@",
-             name, prevName, (unsigned long)a.length, (unsigned long)b.length, total, s]);
 }
 
-#pragma mark - .ca watcher (100 ms) + closest-size diff
-
-static void startCaWatcher(void) {
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        int lastCount = -1;
-        long long lastMtime = 0;
-        while (1) {
-            usleep(100000);
-            @autoreleasepool {
-                NSFileManager *fm = [NSFileManager defaultManager];
-                NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-                NSArray *list = [fm contentsOfDirectoryAtPath:docs error:nil];
-                int count = 0;
-                long long newest = 0;
-                NSString *newestName = nil;
-                for (NSString *n in list) {
-                    if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
-                    count++;
-                    NSString *full = [docs stringByAppendingPathComponent:n];
-                    NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
-                    NSDate *mt = at[NSFileModificationDate];
-                    long long m = mt ? (long long)[mt timeIntervalSince1970] : 0;
-                    if (m > newest) { newest = m; newestName = n; }
-                }
-                if (newestName && (count != lastCount || newest != lastMtime)) {
-                    lastCount = count;
-                    lastMtime = newest;
-                    NSString *full = [docs stringByAppendingPathComponent:newestName];
-                    NSData *d = [NSData dataWithContentsOfFile:full];
-                    logLine([NSString stringWithFormat:@"CANEWFILE count=%d name=%@ size=%lu",
-                             count, newestName, (unsigned long)d.length]);
-                    if (d.length >= 64) {
-                        logLine([NSString stringWithFormat:@"CAHEAD %@ %@", newestName, hexBytes(d.bytes, 64)]);
-                    }
-                    NSData *best = nil;
-                    NSString *bestName = nil;
-                    NSUInteger bestDelta = 3001;
-                    for (NSDictionary *r in gRecent) {
-                        NSData *d2 = r[@"data"];
-                        long diff = (long)d2.length - (long)d.length;
-                        if (diff < 0) diff = -diff;
-                        if ((NSUInteger)diff < bestDelta) { bestDelta = (NSUInteger)diff; best = d2; bestName = r[@"name"]; }
-                    }
-                    if (best) {
-                        diffData(best, d, newestName, bestName);
-                    } else {
-                        logLine([NSString stringWithFormat:@"CADIFF %@ no-match size=%lu", newestName, (unsigned long)d.length]);
-                    }
-                    [gRecent addObject:@{@"name": newestName, @"data": d}];
-                    while (gRecent.count > 10) [gRecent removeObjectAtIndex:0];
-                }
+static void dumpFiles(NSString *tag) {
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray *dirs = @[
+            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject,
+            NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject,
+            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
+        ];
+        int n = 0;
+        for (NSString *root in dirs) {
+            if (!root) continue;
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+            NSString *rel = nil;
+            while ((rel = [en nextObject]) && n < 400) {
+                NSString *full = [root stringByAppendingPathComponent:rel];
+                NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
+                if (!at) continue;
+                if ([at[NSFileType] isEqual:NSFileTypeDirectory]) continue;
+                unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
+                NSDate *mt = at[NSFileModificationDate];
+                long long m = mt ? (long long)[mt timeIntervalSince1970] : 0;
+                if ([rel hasSuffix:@".ca"]) continue;
+                logLine([NSString stringWithFormat:@"FILE %@ %@ size=%llu mtime=%lld",
+                         tag, rel, sz, m]);
+                n++;
             }
         }
-    });
+        logLine([NSString stringWithFormat:@"FILEDUMP %@ count=%d", tag, n]);
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"FILEDUMP exc %@", e.reason]);
+    }
 }
 
-#pragma mark - MARK scan
+#pragma mark - .ca scan
 
 static void scanCaFiles(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -146,8 +122,7 @@ static void scanCaFiles(void) {
         NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
         unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
         NSDate *mt = at[NSFileModificationDate];
-        [cas addObject:@{@"path": full,
-                         @"name": rel.lastPathComponent,
+        [cas addObject:@{@"name": rel.lastPathComponent,
                          @"size": @(sz),
                          @"mtime": @(mt ? (long long)[mt timeIntervalSince1970] : 0)}];
     }
@@ -160,8 +135,6 @@ static void scanCaFiles(void) {
         logLine([NSString stringWithFormat:@"CANEW %@ size=%llu mtime=%lld",
                  e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
     }
-    logLine(@"CA dump done");
-    updateStat([NSString stringWithFormat:@"ca: %lu", (unsigned long)cas.count], UIColor.whiteColor);
 }
 
 #pragma mark - integrity hooks
@@ -460,7 +433,11 @@ static void installNetHooks(void) {
 - (void)markTapped:(id)s {
     logLine(@"USERMARK tapped");
     updateLabel(@"MARKED");
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanCaFiles(); });
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        dumpDefaults();
+        dumpFiles(@"mark");
+        scanCaFiles();
+    });
 }
 @end
 static MMBtn *gBtn;
@@ -513,7 +490,7 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:gLabel];
 
         gStat = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, 320, 44)];
-        gStat.text = @"ca: ?";
+        gStat.text = @"state: ?";
         gStat.textColor = UIColor.whiteColor;
         gStat.font = [UIFont boldSystemFontOfSize:16];
         gStat.textAlignment = NSTextAlignmentCenter;
@@ -546,7 +523,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=DIFF2 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE1 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
@@ -554,7 +531,9 @@ __attribute__((constructor)) static void start(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(0, 0), ^{ scanCaFiles(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(0, 0), ^{ startCaWatcher(); });
+                   dispatch_get_global_queue(0, 0), ^{
+        dumpDefaults();
+        dumpFiles(@"launch");
+        scanCaFiles();
+    });
 }
