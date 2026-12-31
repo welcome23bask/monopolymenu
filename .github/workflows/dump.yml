@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: brute
+      - name: search
         run: |
           python3 - <<'EOF'
           MASK = 0xFFFFFFFF
@@ -17,14 +17,18 @@ jobs:
               s ^= (s >> 17)
               s ^= (s << 5) & MASK
               return s & MASK
-          def build(seed, fold):
+          def build(seed, mode):
               Q = [0]*16
               s = seed & MASK
               for i in range(16):
                   s = xs(s)
                   Q[i] = s
-              if fold:
+              if mode == 0:
                   Q[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
+              elif mode == 1:
+                  pass
+              elif mode == 2:
+                  Q[0] = ((seed >> 32) & MASK) ^ (seed & MASK)
               return [Q, 362436, 15]
           def cmwc(st):
               Q, c, i = st
@@ -40,21 +44,22 @@ jobs:
               Q[i] = (0xFFFFFFFE - x) & MASK
               return Q[i], [Q, c, i]
           seeds = {
-              "S^I": S ^ I, "S": S, "S+I": S + I, "S-I": S - I,
-              "S^1": S ^ 1, "S&32": S & MASK, "hi^lo": ((S >> 32) ^ (S & MASK)),
-              "~S^I": (~S) & 0xFFFFFFFFFFFFFFFF ^ I,
+              "S": S, "S^I": S ^ I, "S+I": S + I, "S-I": S - I,
+              "S^60": S ^ 60, "S^72": S ^ 72, "S+60": S + 60, "S+72": S + 72,
+              "S^I^60": S ^ I ^ 60, "S^I^72": S ^ I ^ 72,
+              "hi": (S >> 32), "lo": (S & MASK), "hi^lo": (S >> 32) ^ (S & MASK),
+              "S^1^2": S ^ 3, "I": I,
           }
-          for sname, seed in seeds.items():
-              for fold in (True, False):
-                  for pre in range(0, 90):
-                      st = build(seed, fold)
-                      for _ in range(pre):
-                          _, st = cmwc(st)
-                      out = []
-                      for k in range(12):
-                          v, st = cmwc(st)
-                          out.append(1 + ((v * 6) >> 32))
-                      if out == WANT:
-                          print("MATCH seed=", sname, hex(seed), "fold=", fold, "pre=", pre)
+          for name, seed in seeds.items():
+              for mode in (0, 1, 2):
+                  st = build(seed, mode)
+                  vals = []
+                  for k in range(400):
+                      v, st = cmwc(st)
+                      vals.append(v)
+                  dice = [1 + ((v * 6) >> 32) for v in vals]
+                  for start in range(len(dice) - 12):
+                      if dice[start:start+12] == WANT:
+                          print("MATCH", name, hex(seed), "mode", mode, "start", start)
           print("DONE")
           EOF
