@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
+#import <mach/vm_region.h>
 #import <mach-o/dyld.h>
 #import <time.h>
 #import <string.h>
@@ -31,25 +33,12 @@ static void (*p_thread_attach)(void *domain);
 
 static UILabel *gLabel;
 static UIWindow *gWin;
-static void (*orig_setRoll)(void *self, void *arr);
 static BOOL gSetupDone;
+static void *gRollKlass;
+static volatile BOOL gScanning;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
-}
-
-static void hook_setRoll(void *self, void *arr) {
-    if (arr) {
-        int len = *(int *)((char *)arr + 0x18);
-        int *data = (int *)((char *)arr + 0x20);
-        if (len > 0 && len < 8) {
-            NSMutableString *s = [NSMutableString stringWithString:@"NEXT ROLL: "];
-            for (int i = 0; i < len; i++) [s appendFormat:@"%d ", data[i]];
-            logLine(s);
-            updateLabel(s);
-        }
-    }
-    orig_setRoll(self, arr);
 }
 
 static void *findClass(const char *name) {
@@ -140,28 +129,89 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network log
+#pragma mark - object scan
 
-static NSString *bodySnip(NSData *d) {
-    if (!d || d.length == 0) return @"";
-    NSUInteger n = d.length > 300 ? 300 : d.length;
-    NSData *sub = [d subdataWithRange:NSMakeRange(0, n)];
-    NSString *s = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
-    if (!s) {
-        NSMutableString *hex = [NSMutableString string];
-        const uint8_t *b = sub.bytes;
-        for (NSUInteger i = 0; i < sub.length && i < 90; i++) [hex appendFormat:@"%02x", b[i]];
-        return [NSString stringWithFormat:@"hex:%@", hex];
+static void scanForRollAction(void) {
+    if (!gRollKlass || gScanning) return;
+    gScanning = YES;
+    void *klass = gRollKlass;
+    const size_t CH = 1 << 20;
+    uint8_t *buf = malloc(CH);
+    if (!buf) { gScanning = NO; return; }
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
+    int found = 0;
+    int checked = 0;
+    while (1) {
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t ic = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size,
+                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &ic, &obj);
+        if (kr != KERN_SUCCESS || size == 0) break;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) {
+            vm_address_t a = addr;
+            vm_size_t rem = size;
+            while (rem > 0 && found < 8) {
+                vm_size_t chunk = rem > CH ? CH : rem;
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), a, chunk, (vm_address_t)buf, &got) == KERN_SUCCESS && got >= 8) {
+                    for (size_t off = 0; off + 8 <= got; off += 8) {
+                        if (*(uintptr_t *)(buf + off) == (uintptr_t)klass) {
+                            checked++;
+                            uintptr_t inst = (uintptr_t)(a + off);
+                            uintptr_t arrp = 0;
+                            vm_size_t g2 = 0;
+                            if (vm_read_overwrite(mach_task_self(), inst + 0x80, 8, (vm_address_t)&arrp, &g2) == KERN_SUCCESS && arrp) {
+                                int32_t len = 0;
+                                if (vm_read_overwrite(mach_task_self(), arrp + 0x18, 4, (vm_address_t)&len, &g2) == KERN_SUCCESS &&
+                                    len >= 1 && len <= 4) {
+                                    int32_t vals[4] = {0};
+                                    if (vm_read_overwrite(mach_task_self(), arrp + 0x20, 4 * len, (vm_address_t)vals, &g2) == KERN_SUCCESS) {
+                                        BOOL ok = YES;
+                                        NSMutableString *s = [NSMutableString stringWithString:@"NEXT ROLL: "];
+                                        for (int i = 0; i < len; i++) {
+                                            if (vals[i] < 1 || vals[i] > 6) { ok = NO; break; }
+                                            [s appendFormat:@"%d ", vals[i]];
+                                        }
+                                        if (ok) {
+                                            logLine([NSString stringWithFormat:@"%@ inst=%p arr=%p", s, (void *)inst, (void *)arrp]);
+                                            updateLabel(s);
+                                            found++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                a += chunk;
+                rem -= chunk;
+            }
+        }
+        addr += size;
     }
-    return s;
+    free(buf);
+    if (found == 0) logLine([NSString stringWithFormat:@"scan done: no roll action (klass hits=%d)", checked]);
+    gScanning = NO;
 }
 
-static void logReq(NSURLRequest *req) {
+static void triggerScan(void) {
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForRollAction(); });
+}
+
+#pragma mark - network log
+
+static void logReq(NSURLRequest *req, NSData *body) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
     if (p.length > 80) p = [p substringToIndex:80];
     logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, p]);
+    if ([p containsString:@"clientactionsequences"]) {
+        logLine(@"triggering roll scan");
+        triggerScan();
+    }
 }
 
 @interface MMDlg : NSProxy
@@ -184,19 +234,13 @@ static void logReq(NSURLRequest *req) {
 - (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
 
 - (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d {
-    NSString *p = t.originalRequest.URL.path ?: @"";
-    if ([p containsString:@"/int/"])
-        logLine([NSString stringWithFormat:@"INTBODY %@ :: %@", p, bodySnip(d)]);
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
 }
 
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
     NSHTTPURLResponse *r = (NSHTTPURLResponse *)t.response;
-    NSString *p = t.originalRequest.URL.path ?: @"";
-    if ([p containsString:@"/int/"] || r.statusCode == 403)
-        logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)r.statusCode,
-                 t.originalRequest.URL.host ?: @"", p,
-                 e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
+    if (r.statusCode == 403)
+        logLine([NSString stringWithFormat:@"DONE 403 %@%@", t.originalRequest.URL.host ?: @"", t.originalRequest.URL.path ?: @""]);
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s task:t didCompleteWithError:e];
 }
 @end
@@ -204,26 +248,18 @@ static void logReq(NSURLRequest *req) {
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url;
 
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    logReq(req);
+    logReq(req, nil);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
-        NSString *p = req.URL.path ?: @"";
-        if ([p containsString:@"/int/"] || hr.statusCode == 403) {
-            logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)hr.statusCode,
-                     req.URL.host ?: @"", p,
-                     e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
-            if (d.length > 0) logLine([NSString stringWithFormat:@"  RBODY %@", bodySnip(d)]);
-        }
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
 }
 static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
-    logReq(req);
+    logReq(req, nil);
     return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
 }
 static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
-    logReq(req);
+    logReq(req, nil);
     return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
@@ -278,15 +314,8 @@ static void setup(void) {
         if (!dom) return;
         if (p_thread_attach) p_thread_attach(dom);
 
-        void *k = findClass("RollClientActionV2");
-        if (k) {
-            MethodInfo *mr = p_class_get_method_from_name(k, "set_RollResult", 1);
-            if (mr) {
-                orig_setRoll = *(void **)mr;
-                *(void **)mr = (void *)hook_setRoll;
-                logLine(@"hooked set_RollResult");
-            }
-        }
+        gRollKlass = findClass("RollClientActionV2");
+        logLine([NSString stringWithFormat:@"RollClientActionV2 klass=%p", gRollKlass]);
         gSetupDone = YES;
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"exc %@", e.reason]);
