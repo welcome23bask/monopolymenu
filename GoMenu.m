@@ -2,8 +2,6 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
-#import <mach/vm_region.h>
-#import <mach-o/dyld.h>
 #import <time.h>
 #import <string.h>
 #import <stdio.h>
@@ -13,6 +11,8 @@
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
+static NSMutableDictionary *gWatched;
+static NSMutableSet *gSeenCa;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -21,6 +21,8 @@ static void logInit(void) {
     [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
     [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
+    gWatched = [NSMutableDictionary new];
+    gSeenCa = [NSMutableSet new];
 }
 
 static void logLine(NSString *s) {
@@ -52,89 +54,65 @@ static void updateStat(NSString *t, UIColor *c) {
     });
 }
 
-static NSString *clip(NSString *s, NSUInteger n) {
-    if (!s) return @"(nil)";
-    if (s.length <= n) return s;
-    return [[s substringToIndex:n] stringByAppendingString:@"…"];
+#pragma mark - pref + .ca watcher
+
+static NSArray *watchedKeys(void) {
+    return @[@"In_Session_Random_Index",
+             @"Times_Go_Button_Pressed_In_Session",
+             @"HasAutoRolled",
+             @"last_session",
+             @"first_day_opened_V2",
+             @"time_to_roll_session_index_local_count_61667760",
+             @"time_to_roll_session_index_local_date_61667760",
+             @"Login_Time"];
 }
 
-#pragma mark - state dump
-
-static void dumpDefaults(void) {
+static void pollDefaults(void) {
     @try {
-        NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
-        logLine([NSString stringWithFormat:@"DEFAULTS count=%lu", (unsigned long)d.count]);
-        NSArray *keys = [d.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        for (NSString *k in keys) {
-            id v = d[k];
-            NSString *vs = [v description];
-            logLine([NSString stringWithFormat:@"DEF %@ = %@", k, clip(vs, 200)]);
-        }
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"DEFAULTS exc %@", e.reason]);
-    }
-}
-
-static void dumpFiles(NSString *tag) {
-    @try {
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSArray *dirs = @[
-            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject,
-            NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject,
-            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
-        ];
-        int n = 0;
-        for (NSString *root in dirs) {
-            if (!root) continue;
-            NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
-            NSString *rel = nil;
-            while ((rel = [en nextObject]) && n < 400) {
-                NSString *full = [root stringByAppendingPathComponent:rel];
-                NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
-                if (!at) continue;
-                if ([at[NSFileType] isEqual:NSFileTypeDirectory]) continue;
-                unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
-                NSDate *mt = at[NSFileModificationDate];
-                long long m = mt ? (long long)[mt timeIntervalSince1970] : 0;
-                if ([rel hasSuffix:@".ca"]) continue;
-                logLine([NSString stringWithFormat:@"FILE %@ %@ size=%llu mtime=%lld",
-                         tag, rel, sz, m]);
-                n++;
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        for (NSString *k in watchedKeys()) {
+            id v = [ud objectForKey:k];
+            NSString *vs = v ? [v description] : @"(nil)";
+            NSString *prev = gWatched[k];
+            if (!prev || ![prev isEqualToString:vs]) {
+                gWatched[k] = vs;
+                logLine([NSString stringWithFormat:@"PREF %@ = %@", k, vs]);
             }
         }
-        logLine([NSString stringWithFormat:@"FILEDUMP %@ count=%d", tag, n]);
     } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"FILEDUMP exc %@", e.reason]);
+        logLine([NSString stringWithFormat:@"PREF exc %@", e.reason]);
     }
 }
 
-#pragma mark - .ca scan
+static void pollCa(void) {
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSArray *list = [fm contentsOfDirectoryAtPath:docs error:nil];
+        for (NSString *n in list) {
+            if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
+            if ([gSeenCa containsObject:n]) continue;
+            [gSeenCa addObject:n];
+            NSString *full = [docs stringByAppendingPathComponent:n];
+            NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
+            unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
+            logLine([NSString stringWithFormat:@"CANEW %@ size=%llu", n, sz]);
+        }
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"CA exc %@", e.reason]);
+    }
+}
 
-static void scanCaFiles(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSMutableArray *cas = [NSMutableArray array];
-    NSDirectoryEnumerator *en = [fm enumeratorAtPath:docs];
-    NSString *rel = nil;
-    while ((rel = [en nextObject])) {
-        if (![rel.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
-        NSString *full = [docs stringByAppendingPathComponent:rel];
-        NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
-        unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
-        NSDate *mt = at[NSFileModificationDate];
-        [cas addObject:@{@"name": rel.lastPathComponent,
-                         @"size": @(sz),
-                         @"mtime": @(mt ? (long long)[mt timeIntervalSince1970] : 0)}];
-    }
-    [cas sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [a[@"mtime"] compare:b[@"mtime"]];
-    }];
-    logLine([NSString stringWithFormat:@"CA count=%lu", (unsigned long)cas.count]);
-    for (NSInteger i = (NSInteger)cas.count - 1, k = 0; i >= 0 && k < 5; i--, k++) {
-        NSDictionary *e = cas[i];
-        logLine([NSString stringWithFormat:@"CANEW %@ size=%llu mtime=%lld",
-                 e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
-    }
+static void startWatcher(void) {
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        while (1) {
+            usleep(400000);
+            @autoreleasepool {
+                pollDefaults();
+                pollCa();
+            }
+        }
+    });
 }
 
 #pragma mark - integrity hooks
@@ -146,7 +124,6 @@ static void hookCloudKit(void) {
         Method m = class_getClassMethod(ck, NSSelectorFromString(@"defaultContainer"));
         if (m) {
             method_setImplementation(m, imp_implementationWithBlock(^id(id self) {
-                logLine(@"CK defaultContainer -> nil");
                 return nil;
             }));
         }
@@ -208,186 +185,63 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network log
-
-static NSData *drainStream(NSInputStream *st) {
-    if (!st) return nil;
-    if (st.streamStatus == NSStreamStatusNotOpen) [st open];
-    NSMutableData *d = [NSMutableData new];
-    uint8_t buf[8192];
-    for (int i = 0; i < 8192; i++) {
-        NSInteger n = [st read:buf maxLength:sizeof(buf)];
-        if (n <= 0) break;
-        [d appendBytes:buf length:(NSUInteger)n];
-    }
-    [st close];
-    return d;
-}
+#pragma mark - network log (minimal)
 
 static BOOL isInterestingHost(NSString *h) {
     return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
 }
 
-static BOOL isActionPath(NSString *p) {
-    return [p containsString:@"clientactionsequences"] || [p containsString:@"roll"] || [p containsString:@"dice"];
-}
-
-static void logActionNames(NSData *body) {
-    const uint8_t *b = body.bytes;
-    NSUInteger n = body.length;
-    NSUInteger i = 0;
-    int shown = 0;
-    while (i < n) {
-        if (b[i] >= 0x20 && b[i] < 0x7f) {
-            NSUInteger s = i;
-            while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
-            NSUInteger len = i - s;
-            if (len >= 6 && len <= 64) {
-                NSString *str = [[NSString alloc] initWithBytes:b + s length:len encoding:NSUTF8StringEncoding];
-                if (str && [str containsString:@"ClientAction"]) {
-                    if (shown < 30) {
-                        shown++;
-                        logLine([NSString stringWithFormat:@"ACT %lu %@", (unsigned long)s, str]);
-                    }
-                }
-            }
-        } else i++;
-    }
-    logLine([NSString stringWithFormat:@"ACTCOUNT %d len=%lu", shown, (unsigned long)n]);
-}
-
-static void handleActionBody(NSData *body) {
-    logActionNames(body);
-    NSData *needle = [@"RollClientActionV2" dataUsingEncoding:NSUTF8StringEncoding];
-    NSRange r = [body rangeOfData:needle options:0 range:NSMakeRange(0, body.length)];
-    if (r.location != NSNotFound) {
-        logLine([NSString stringWithFormat:@"ROLLFOUND off=%lu len=%lu", (unsigned long)r.location, (unsigned long)body.length]);
-        updateStat(@"last roll: REAL ✓", UIColor.greenColor);
-    } else {
-        logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
-    }
-}
-
-static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
+static void logReq(NSURLRequest *req) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
-    NSString *p = req.URL.path ?: @"";
     if (!isInterestingHost(h)) return;
-    if (p.length > 80) p = [p substringToIndex:80];
-    NSUInteger bl = body.length ?: req.HTTPBody.length;
-    logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu%@", req.HTTPMethod ?: @"?", h, p,
-             (unsigned long)bl, fromStream ? @" (stream)" : @""]);
-    if (body.length && isActionPath(p) && body.length > 200) {
-        handleActionBody(body);
-    }
+    NSString *p = req.URL.path ?: @"";
+    if (p.length > 60) p = [p substringToIndex:60];
+    logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, p]);
 }
 
-static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *e) {
+static void logResp(NSURLRequest *req, NSURLResponse *resp, NSError *e) {
     NSString *h = req.URL.host ?: @"";
-    NSString *p = req.URL.path ?: @"";
     if (!isInterestingHost(h)) return;
-    if (p.length > 80) p = [p substringToIndex:80];
     NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-    logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
-             (unsigned long)d.length, (long)(e ? e.code : 0)]);
+    if (code == 200) return;
+    NSString *p = req.URL.path ?: @"";
+    if (p.length > 60) p = [p substringToIndex:60];
+    logLine([NSString stringWithFormat:@"RESP %ld %@%@ err=%ld", (long)code, h, p, (long)(e ? e.code : 0)]);
 }
-
-@interface MMDlg : NSProxy
-{
-    id _t;
-    NSMutableData *_acc;
-    NSURLSessionTask *_accTask;
-}
-+ (instancetype)wrap:(id)t;
-@end
-@implementation MMDlg
-+ (instancetype)wrap:(id)t {
-    MMDlg *w = [MMDlg alloc];
-    w->_t = t;
-    return w;
-}
-- (BOOL)respondsToSelector:(SEL)s { return [_t respondsToSelector:s]; }
-- (BOOL)conformsToProtocol:(Protocol *)p { return [_t conformsToProtocol:p]; }
-- (BOOL)isKindOfClass:(Class)c { return [_t isKindOfClass:c]; }
-- (BOOL)isMemberOfClass:(Class)c { return [_t isMemberOfClass:c]; }
-- (id)methodSignatureForSelector:(SEL)s { return [_t methodSignatureForSelector:s]; }
-- (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
-
-- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d {
-    @synchronized (self) {
-        if (_accTask != t) { _accTask = t; _acc = [NSMutableData new]; }
-        if (d) [_acc appendData:d];
-    }
-    if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
-}
-
-- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
-    NSData *body = nil;
-    @synchronized (self) { if (_accTask == t) body = [_acc copy]; }
-    logResp(t.originalRequest, t.response, body, e);
-    if ([_t respondsToSelector:_cmd]) [_t URLSession:s task:t didCompleteWithError:e];
-}
-@end
 
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
 
-static NSURLRequest *captureReq(NSURLRequest *req, NSData **outBody, BOOL *outStream) {
-    NSData *body = req.HTTPBody;
-    BOOL st = NO;
-    if (!body && req.HTTPBodyStream) {
-        NSData *d = drainStream(req.HTTPBodyStream);
-        if (d.length) {
-            body = d;
-            st = YES;
-            NSMutableURLRequest *m = [req mutableCopy];
-            m.HTTPBody = d;
-            *outBody = body;
-            *outStream = st;
-            return m;
-        }
-    }
-    *outBody = body;
-    *outStream = st;
-    return req;
-}
-
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    NSData *body = nil; BOOL st = NO;
-    NSURLRequest *r2 = captureReq(req, &body, &st);
-    logReq(req, body, st);
+    logReq(req);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        logResp(r2, r, d, e);
+        logResp(req, r, e);
         if (ch) ch(d, r, e);
     };
-    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, r2, wrap);
+    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
 }
 static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
-    NSData *body = nil; BOOL st = NO;
-    NSURLRequest *r2 = captureReq(req, &body, &st);
-    logReq(req, body, st);
-    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, r2, del);
+    logReq(req);
+    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
 }
 static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
-    NSData *body = nil; BOOL st = NO;
-    NSURLRequest *r2 = captureReq(req, &body, &st);
-    logReq(req, body, st);
-    return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, r2);
+    logReq(req);
+    return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
 }
 static id h_up_ch(id self, SEL _cmd, NSURLRequest *req, NSData *data, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    logReq(req, data, NO);
+    logReq(req);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        logResp(req, r, d, e);
+        logResp(req, r, e);
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))o_up_ch)(self, _cmd, req, data, wrap);
 }
 static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
-    logReq(req, data, NO);
+    logReq(req);
     return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
-    id d = del ? [MMDlg wrap:del] : del;
-    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, d, q);
+    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, del, q);
 }
 static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
@@ -434,9 +288,8 @@ static void installNetHooks(void) {
     logLine(@"USERMARK tapped");
     updateLabel(@"MARKED");
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        dumpDefaults();
-        dumpFiles(@"mark");
-        scanCaFiles();
+        pollDefaults();
+        pollCa();
     });
 }
 @end
@@ -490,7 +343,7 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:gLabel];
 
         gStat = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, 320, 44)];
-        gStat.text = @"state: ?";
+        gStat.text = @"watching";
         gStat.textColor = UIColor.whiteColor;
         gStat.font = [UIFont boldSystemFontOfSize:16];
         gStat.textAlignment = NSTextAlignmentCenter;
@@ -523,7 +376,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE1 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE2 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
@@ -531,9 +384,5 @@ __attribute__((constructor)) static void start(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(0, 0), ^{
-        dumpDefaults();
-        dumpFiles(@"launch");
-        scanCaFiles();
-    });
+                   dispatch_get_global_queue(0, 0), ^{ startWatcher(); });
 }
