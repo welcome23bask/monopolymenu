@@ -119,27 +119,13 @@ static NSData *xorData(NSData *d, uint8_t k) {
     return o;
 }
 
-static NSData *tryInflate(NSData *d) {
-    if (d.length < 6) return nil;
-    z_stream zs;
-    memset(&zs, 0, sizeof(zs));
-    if (inflateInit2(&zs, 15 + 32) != Z_OK) return nil;
-    zs.next_in = (Bytef *)d.bytes;
-    zs.avail_in = (uInt)d.length;
-    NSMutableData *out = [NSMutableData data];
-    uint8_t buf[8192];
-    int ret = Z_OK;
-    do {
-        zs.next_out = buf;
-        zs.avail_out = sizeof(buf);
-        ret = inflate(&zs, Z_NO_FLUSH);
-        if (ret != Z_OK && ret != Z_STREAM_END) break;
-        NSUInteger have = sizeof(buf) - zs.avail_out;
-        if (have) [out appendBytes:buf length:have];
-    } while (ret != Z_STREAM_END && out.length < 300000);
-    inflateEnd(&zs);
-    if (ret == Z_STREAM_END && out.length > 0) return out;
-    return nil;
+static BOOL containsStr(const uint8_t *b, NSUInteger n, const char *s) {
+    size_t sl = strlen(s);
+    if (sl == 0 || n < sl) return NO;
+    for (NSUInteger i = 0; i + sl <= n; i++) {
+        if (memcmp(b + i, s, sl) == 0) return YES;
+    }
+    return NO;
 }
 
 #pragma mark - protobuf helpers
@@ -156,49 +142,21 @@ static BOOL readVarint(const uint8_t *b, NSUInteger n, NSUInteger *i, uint64_t *
     return NO;
 }
 
-static BOOL validateProto(const uint8_t *b, NSUInteger n) {
-    NSUInteger i = 0;
-    int fields = 0;
-    while (i < n) {
-        uint64_t key = 0;
-        if (!readVarint(b, n, &i, &key)) return NO;
-        uint32_t f = (uint32_t)(key >> 3), wt = (uint32_t)(key & 7);
-        if (f == 0) return NO;
-        if (wt == 0) {
-            uint64_t v = 0;
-            if (!readVarint(b, n, &i, &v)) return NO;
-        } else if (wt == 2) {
-            uint64_t len = 0;
-            if (!readVarint(b, n, &i, &len)) return NO;
-            if (len > n || i + len > n) return NO;
-            i += (NSUInteger)len;
-        } else if (wt == 5) {
-            if (i + 4 > n) return NO;
-            i += 4;
-        } else if (wt == 1) {
-            if (i + 8 > n) return NO;
-            i += 8;
-        } else {
-            return NO;
-        }
-        fields++;
-    }
-    return fields >= 2;
-}
-
-static int detectKey(NSData *raw) {
+static int detectKeyOff(NSData *raw, int *offOut) {
     const uint8_t *b = raw.bytes;
     NSUInteger n = raw.length;
-    if (n < 20) return -1;
-    for (int k = 0; k < 256; k++) {
-        if ((b[5] ^ k) != 0x0a) continue;
-        if ((b[6] ^ k) != 0x20) continue;
-        int ok = 1;
-        for (int i = 0; i < 32; i++) {
-            uint8_t c = b[7 + i] ^ k;
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { ok = 0; break; }
+    if (n < 45) return -1;
+    for (int off = 3; off <= 6; off++) {
+        for (int k = 0; k < 256; k++) {
+            if ((b[off] ^ k) != 0x0a) continue;
+            if ((b[off + 1] ^ k) != 0x20) continue;
+            int ok = 1;
+            for (int i = 0; i < 32; i++) {
+                uint8_t c = b[off + 2 + i] ^ k;
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { ok = 0; break; }
+            }
+            if (ok) { *offOut = off; return k; }
         }
-        if (ok) return k;
     }
     return -1;
 }
@@ -297,31 +255,24 @@ static void walkProto(const uint8_t *b, NSUInteger n, int depth, NSMutableString
 
 static void dumpCaProto(NSString *name, NSData *raw) {
     @try {
-        int k = detectKey(raw);
-        NSData *dec = nil;
-        if (k >= 0) {
-            dec = xorData(raw, (uint8_t)k);
-        } else {
-            NSData *x = xorData(raw, 0x45);
-            NSData *inf = tryInflate(x);
-            if (inf && validateProto((const uint8_t *)inf.bytes, inf.length)) {
-                logLine([NSString stringWithFormat:@"CAINFLATE %@ ok", name]);
-                dec = inf;
-            } else {
-                logLine([NSString stringWithFormat:@"CARAW %@ %@", name, hexStr(raw, 128)]);
-                return;
-            }
+        int off = 5;
+        int k = detectKeyOff(raw, &off);
+        if (k < 0) {
+            logLine([NSString stringWithFormat:@"CARAW %@ %@", name, hexStr(raw, 128)]);
+            return;
         }
+        NSData *dec = xorData(raw, (uint8_t)k);
         const uint8_t *b = dec.bytes;
         NSUInteger n = dec.length;
-        if (n < 12) return;
         NSMutableString *out = [NSMutableString string];
         int cnt = 0;
-        walkProto(b + 5, n - 5, 0, out, &cnt);
-        logLine([NSString stringWithFormat:@"CAKEY %@ 0x%02x", name, k >= 0 ? k : 0]);
+        walkProto(b + off, n - (NSUInteger)off, 0, out, &cnt);
+        logLine([NSString stringWithFormat:@"CAKEY %@ 0x%02x off=%d", name, k, off]);
         logLine([NSString stringWithFormat:@"CAPROTO %@ %@", name, out]);
+        if (containsStr(b, n, "RollClientActionV2"))
+            logLine([NSString stringWithFormat:@"CAROLL %@", name]);
         int d1 = 0, d2 = 0;
-        if (scanDice(b + 5, n - 5, 0, &d1, &d2)) {
+        if (scanDice(b + off, n - (NSUInteger)off, 0, &d1, &d2)) {
             logLine([NSString stringWithFormat:@"DICE %@ %d,%d", name, d1, d2]);
             gD1 = d1; gD2 = d2;
             refreshPrediction();
@@ -851,7 +802,7 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (inflate + raw fallback)");
+    logLine(@"net hooks installed (both header offsets)");
 }
 
 @interface MMBtn : NSObject
@@ -978,7 +929,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE19 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE20 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
