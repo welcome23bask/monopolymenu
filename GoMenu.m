@@ -11,8 +11,10 @@
 
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
+static time_t gT0;
 
 static void logInit(void) {
+    gT0 = time(NULL);
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
     [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
@@ -22,9 +24,10 @@ static void logInit(void) {
 
 static void logLine(NSString *s) {
     if (!gLog) gLog = [NSMutableString new];
-    [gLog appendFormat:@"%@\n", s];
+    NSString *line = [NSString stringWithFormat:@"[%ld] %@", (long)(time(NULL) - gT0), s];
+    [gLog appendFormat:@"%@\n", line];
     if (!gFH) return;
-    NSData *d = [[s stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *d = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
     @synchronized (gFH) { [gFH writeData:d]; }
 }
 
@@ -53,7 +56,6 @@ static UILabel *gStat;
 static UIWindow *gWin;
 static BOOL gSetupDone;
 static void *gRollKlass;
-static volatile BOOL gScanning;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
@@ -124,77 +126,62 @@ static NSString *hexOf(NSData *d, NSUInteger maxLen) {
     return s;
 }
 
-#pragma mark - inline body dump (only for the roll body)
-
-static int gDumpN;
-
-static void dumpBodyInline(NSData *body, NSString *tag) {
-    const uint8_t *b = body.bytes;
-    size_t n = body.length;
-    gDumpN++;
-    NSMutableString *out = [NSMutableString stringWithCapacity:n * 3 + 4096];
-    [out appendFormat:@"\n===== BODY %@ #%d len=%zu =====\n## STRINGS\n", tag, gDumpN, n];
-    size_t i = 0;
+static NSString *stringsOf(NSData *d, NSUInteger maxLen) {
+    if (!d.length) return @"";
+    const uint8_t *b = d.bytes;
+    NSUInteger n = d.length < maxLen ? d.length : maxLen;
+    NSMutableString *s = [NSMutableString string];
+    NSUInteger i = 0;
     while (i < n) {
         if (b[i] >= 0x20 && b[i] < 0x7f) {
-            size_t s = i;
+            NSUInteger st = i;
             while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
-            if (i - s >= 4) {
-                NSString *str = [[NSString alloc] initWithBytes:b + s length:(i - s) encoding:NSUTF8StringEncoding];
-                if (str) [out appendFormat:@"%06zx %@\n", s, str];
+            if (i - st >= 4) {
+                NSString *t = [[NSString alloc] initWithBytes:b + st length:(i - st) encoding:NSUTF8StringEncoding];
+                if (t) [s appendFormat:@"%lx:%@ | ", (unsigned long)st, t];
             }
         } else i++;
     }
-    [out appendString:@"## HEX\n"];
-
-    size_t cap = n * 3 + (n / 16 + 2) * 10 + 64;
-    char *hex = malloc(cap);
-    if (hex) {
-        size_t p = 0;
-        static const char H[] = "0123456789abcdef";
-        for (size_t off = 0; off < n; off += 16) {
-            p += (size_t)snprintf(hex + p, cap - p, "%06zx ", off);
-            size_t lim = (n - off < 16) ? (n - off) : 16;
-            for (size_t k = 0; k < lim; k++) {
-                uint8_t c = b[off + k];
-                hex[p++] = H[c >> 4];
-                hex[p++] = H[c & 15];
-                hex[p++] = ' ';
-            }
-            hex[p++] = '\n';
-        }
-        hex[p] = 0;
-        NSString *hx = [NSString stringWithUTF8String:hex];
-        if (hx) [out appendString:hx];
-        free(hex);
-    }
-    [out appendString:@"===== END BODY =====\n"];
-    logBig(out);
-    logLine([NSString stringWithFormat:@"DUMPED #%d len=%zu", gDumpN, n]);
+    return s;
 }
 
-static void logActionNames(NSData *body) {
-    const uint8_t *b = body.bytes;
-    NSUInteger n = body.length;
-    NSUInteger i = 0;
-    int shown = 0;
-    while (i < n) {
-        if (b[i] >= 0x20 && b[i] < 0x7f) {
-            NSUInteger s = i;
-            while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
-            NSUInteger len = i - s;
-            if (len >= 6 && len <= 64) {
-                NSString *str = [[NSString alloc] initWithBytes:b + s length:len encoding:NSUTF8StringEncoding];
-                if (str && [str containsString:@"ClientAction"]) {
-                    if (shown < 30) {
-                        shown++;
-                        logLine([NSString stringWithFormat:@"ACT %lu %@", (unsigned long)s, str]);
-                    }
+#pragma mark - .ca file scan
+
+static void scanCaFiles(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *lib = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *tmp = NSTemporaryDirectory();
+    NSArray *roots = @[docs ?: @"", lib ?: @"", tmp ?: @""];
+    int nca = 0;
+    for (NSString *root in roots) {
+        if (!root.length) continue;
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+        NSString *rel;
+        int listed = 0;
+        while ((rel = [en nextObject])) {
+            NSString *full = [root stringByAppendingPathComponent:rel];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir) continue;
+            if (listed < 40) {
+                listed++;
+                NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
+                logLine([NSString stringWithFormat:@"FILE %@ size=%llu", rel,
+                         (unsigned long long)[at[NSFileSize] unsignedLongLongValue]]);
+            }
+            if ([rel hasSuffix:@".ca"] || [rel.pathExtension.lowercaseString isEqualToString:@"ca"]) {
+                nca++;
+                NSData *d = [NSData dataWithContentsOfFile:full];
+                logLine([NSString stringWithFormat:@"CA %@ size=%lu", rel, (unsigned long)d.length]);
+                if (d.length && d.length <= 200000) {
+                    logLine([NSString stringWithFormat:@"CAST %@", stringsOf(d, 4000)]);
+                    logLine([NSString stringWithFormat:@"CAHEX %@", hexOf(d, 1200)]);
                 }
             }
-        } else i++;
+        }
     }
-    logLine([NSString stringWithFormat:@"ACTCOUNT %d len=%lu", shown, (unsigned long)n]);
+    logLine([NSString stringWithFormat:@"CA scan done count=%d", nca]);
+    updateStat([NSString stringWithFormat:@"ca files: %d", nca], UIColor.whiteColor);
 }
 
 #pragma mark - integrity hooks
@@ -268,134 +255,6 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - object scan (continuous)
-
-static uintptr_t gProbed[128];
-static int gProbedN;
-static int gInstLogged;
-
-static BOOL alreadyProbed(uintptr_t a) {
-    for (int i = 0; i < gProbedN; i++) if (gProbed[i] == a) return YES;
-    return NO;
-}
-static void markProbed(uintptr_t a) { if (gProbedN < 128) gProbed[gProbedN++] = a; }
-
-static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr) {
-    uintptr_t p = 0;
-    vm_size_t g = 0;
-    if (vm_read_overwrite(mach_task_self(), inst + off, 8, (vm_address_t)&p, &g) != KERN_SUCCESS || g < 8) return nil;
-    if (p < 0x100000000ULL) return nil;
-    uintptr_t kp = 0;
-    if (vm_read_overwrite(mach_task_self(), p, 8, (vm_address_t)&kp, &g) != KERN_SUCCESS || g < 8) return nil;
-    NSString *kn = klassNameOf(kp);
-    if (kn && outPtr) *outPtr = p;
-    return kn;
-}
-
-static NSString *diceInField(uintptr_t inst, int off) {
-    uintptr_t p = 0;
-    NSString *kn = fieldKlassName(inst, off, &p);
-    if (![kn containsString:@"Int32"]) return nil;
-    vm_size_t g = 0;
-    int32_t len = 0;
-    if (vm_read_overwrite(mach_task_self(), p + 0x18, 4, (vm_address_t)&len, &g) != KERN_SUCCESS || g < 4) return nil;
-    if (len < 1 || len > 8) return nil;
-    int32_t v[8] = {0};
-    if (vm_read_overwrite(mach_task_self(), p + 0x20, 4 * len, (vm_address_t)v, &g) != KERN_SUCCESS) return nil;
-    for (int i = 0; i < len; i++) if (v[i] < 1 || v[i] > 6) return nil;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"NEXT ROLL: "];
-    for (int i = 0; i < len; i++) [s appendFormat:@"%d ", v[i]];
-    return s;
-}
-
-static void probeInstance(uintptr_t inst) {
-    uint8_t raw[0xF0];
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), inst + 0x10, sizeof(raw), (vm_address_t)raw, &got) == KERN_SUCCESS && got == sizeof(raw)) {
-        NSMutableString *r = [NSMutableString string];
-        for (int i = 0; i < 0xF0; i += 8) {
-            uintptr_t v;
-            memcpy(&v, raw + i, 8);
-            if (v) [r appendFormat:@"%03x=%016lx ", 0x10 + i, (unsigned long)v];
-        }
-        logLine([NSString stringWithFormat:@"INST %p %@", (void *)inst, r]);
-    }
-    NSMutableString *s = [NSMutableString string];
-    for (int off = 0x10; off <= 0xF0; off += 8) {
-        uintptr_t p = 0;
-        NSString *kn = fieldKlassName(inst, off, &p);
-        if (kn) [s appendFormat:@"%03x=%p:%@ ", off, (void *)p, kn];
-    }
-    logLine([NSString stringWithFormat:@"NAMES %p %@", (void *)inst, s]);
-}
-
-static void scanForRollAction(void) {
-    if (!gRollKlass || gScanning) return;
-    gScanning = YES;
-    void *klass = gRollKlass;
-    const size_t CH = 1 << 20;
-    uint8_t *buf = malloc(CH);
-    if (!buf) { gScanning = NO; return; }
-    vm_address_t addr = 0;
-    vm_size_t size = 0;
-    int found = 0, checked = 0;
-    while (1) {
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t ic = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t obj;
-        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size,
-                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &ic, &obj);
-        if (kr != KERN_SUCCESS || size == 0) break;
-        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) {
-            vm_address_t a = addr;
-            vm_size_t rem = size;
-            while (rem > 0) {
-                vm_size_t chunk = rem > CH ? CH : rem;
-                vm_size_t got = 0;
-                if (vm_read_overwrite(mach_task_self(), a, chunk, (vm_address_t)buf, &got) == KERN_SUCCESS && got >= 8) {
-                    for (size_t off = 0; off + 8 <= got; off += 8) {
-                        if (*(uintptr_t *)(buf + off) == (uintptr_t)klass) {
-                            checked++;
-                            uintptr_t inst = (uintptr_t)(a + off);
-                            if (alreadyProbed(inst)) continue;
-                            markProbed(inst);
-                            if (gInstLogged < 40) {
-                                gInstLogged++;
-                                probeInstance(inst);
-                            }
-                            for (int f = 0x10; f <= 0xF0; f += 8) {
-                                NSString *d = diceInField(inst, f);
-                                if (d) {
-                                    logLine([NSString stringWithFormat:@"%@ inst=%p off=%03x", d, (void *)inst, f]);
-                                    updateLabel(d);
-                                    found++;
-                                }
-                            }
-                        }
-                    }
-                }
-                a += chunk;
-                rem -= chunk;
-            }
-        }
-        addr += size;
-    }
-    free(buf);
-    if (found || checked) {
-        logLine([NSString stringWithFormat:@"scan done: found=%d hits=%d", found, checked]);
-    }
-    gScanning = NO;
-}
-
-static void startScanLoop(void) {
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        while (1) {
-            if (gRollKlass) scanForRollAction();
-            usleep(150000);
-        }
-    });
-}
-
 #pragma mark - network log + request body capture
 
 static NSData *drainStream(NSInputStream *st) {
@@ -420,21 +279,39 @@ static BOOL isActionPath(NSString *p) {
     return [p containsString:@"clientactionsequences"] || [p containsString:@"roll"] || [p containsString:@"dice"];
 }
 
+static void logActionNames(NSData *body) {
+    const uint8_t *b = body.bytes;
+    NSUInteger n = body.length;
+    NSUInteger i = 0;
+    int shown = 0;
+    while (i < n) {
+        if (b[i] >= 0x20 && b[i] < 0x7f) {
+            NSUInteger s = i;
+            while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
+            NSUInteger len = i - s;
+            if (len >= 6 && len <= 64) {
+                NSString *str = [[NSString alloc] initWithBytes:b + s length:len encoding:NSUTF8StringEncoding];
+                if (str && [str containsString:@"ClientAction"]) {
+                    if (shown < 30) {
+                        shown++;
+                        logLine([NSString stringWithFormat:@"ACT %lu %@", (unsigned long)s, str]);
+                    }
+                }
+            }
+        } else i++;
+    }
+    logLine([NSString stringWithFormat:@"ACTCOUNT %d len=%lu", shown, (unsigned long)n]);
+}
+
 static void handleActionBody(NSData *body) {
     logActionNames(body);
     NSData *needle = [@"RollClientActionV2" dataUsingEncoding:NSUTF8StringEncoding];
     NSRange r = [body rangeOfData:needle options:0 range:NSMakeRange(0, body.length)];
     if (r.location != NSNotFound) {
         logLine([NSString stringWithFormat:@"ROLLFOUND off=%lu len=%lu", (unsigned long)r.location, (unsigned long)body.length]);
-        NSUInteger from = r.location > 64 ? r.location - 64 : 0;
-        NSUInteger to = MIN(body.length, r.location + r.length + 400);
-        NSData *ctx = [body subdataWithRange:NSMakeRange(from, to - from)];
-        logLine([NSString stringWithFormat:@"ROLLHEX %@", hexOf(ctx, 700)]);
         updateStat(@"last roll: REAL ✓", UIColor.greenColor);
-        dumpBodyInline(body, @"roll");
     } else {
         logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
-        updateStat(@"last roll: scripted", [UIColor colorWithRed:1.0 green:0.6 blue:0.0 alpha:1.0]);
     }
 }
 
@@ -447,14 +324,8 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
     NSUInteger bl = body.length ?: req.HTTPBody.length;
     logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu%@", req.HTTPMethod ?: @"?", h, p,
              (unsigned long)bl, fromStream ? @" (stream)" : @""]);
-    if (body.length) {
-        if (isActionPath(p)) {
-            if (body.length > 200) {
-                handleActionBody(body);
-            } else {
-                logLine([NSString stringWithFormat:@"REQHEX %@", hexOf(body, 240)]);
-            }
-        }
+    if (body.length && isActionPath(p) && body.length > 200) {
+        handleActionBody(body);
     }
 }
 
@@ -466,9 +337,6 @@ static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *
     NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
     logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
              (unsigned long)d.length, (long)(e ? e.code : 0)]);
-    if (p.length && isActionPath(p)) {
-        logLine([NSString stringWithFormat:@"HEX %@", hexOf(d, 200)]);
-    }
 }
 
 @interface MMDlg : NSProxy
@@ -627,11 +495,17 @@ static void setup(void) {
 
 @interface MMBtn : NSObject
 - (void)copyTapped:(id)s;
+- (void)markTapped:(id)s;
 @end
 @implementation MMBtn
 - (void)copyTapped:(id)s {
     UIPasteboard.generalPasteboard.string = gLog ?: @"";
     updateLabel(@"COPIED");
+}
+- (void)markTapped:(id)s {
+    logLine(@"USERMARK tapped");
+    updateLabel(@"MARKED");
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanCaFiles(); });
 }
 @end
 static MMBtn *gBtn;
@@ -671,7 +545,7 @@ static void buildOverlay(void) {
         gWin = [[MMWindow alloc] initWithWindowScene:sc];
         gWin.windowLevel = UIWindowLevelAlert + 102;
         gWin.backgroundColor = UIColor.clearColor;
-        gWin.frame = CGRectMake(0, H - 174, 320, 88);
+        gWin.frame = CGRectMake(0, H - 218, 320, 132);
         gWin.rootViewController = [UIViewController new];
         gWin.hidden = NO;
 
@@ -684,8 +558,8 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:gLabel];
 
         gStat = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, 320, 44)];
-        gStat.text = @"last roll: -";
-        gStat.textColor = [UIColor colorWithRed:1.0 green:0.6 blue:0.0 alpha:1.0];
+        gStat.text = @"ca files: ?";
+        gStat.textColor = UIColor.whiteColor;
         gStat.font = [UIFont boldSystemFontOfSize:16];
         gStat.textAlignment = NSTextAlignmentCenter;
         gStat.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
@@ -699,6 +573,15 @@ static void buildOverlay(void) {
         b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
         [b addTarget:gBtn action:@selector(copyTapped:) forControlEvents:UIControlEventTouchUpInside];
         [gWin.rootViewController.view addSubview:b];
+
+        UIButton *m = [UIButton buttonWithType:UIButtonTypeSystem];
+        m.frame = CGRectMake(0, 88, 320, 44);
+        [m setTitle:@"MARK (tap to scan .ca files)" forState:UIControlStateNormal];
+        [m setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        m.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        m.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
+        [m addTarget:gBtn action:@selector(markTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [gWin.rootViewController.view addSubview:m];
 
         logLine(@"overlay built");
     } @catch (NSException *e) {
@@ -722,6 +605,6 @@ __attribute__((constructor)) static void start(void) {
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(0, 0), ^{ startScanLoop(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(0, 0), ^{ scanCaFiles(); });
 }
