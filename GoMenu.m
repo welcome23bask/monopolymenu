@@ -8,11 +8,13 @@
 #import <string.h>
 #import <stdio.h>
 #import <unistd.h>
+#import <fcntl.h>
 #import <sys/time.h>
 
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
+static __thread int gInHook;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -52,6 +54,7 @@ static UILabel *gStat;
 static UIWindow *gWin;
 static BOOL gSetupDone;
 static void *gRollKlass;
+static void *gSubKlass;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
@@ -87,6 +90,18 @@ static void *findClass(const char *name) {
 
 #pragma mark - safe memory helpers
 
+static BOOL rd64(uintptr_t a, uint64_t *out) {
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), a, 8, (vm_address_t)out, &got) != KERN_SUCCESS || got < 8) return NO;
+    return YES;
+}
+
+static BOOL rd32(uintptr_t a, uint32_t *out) {
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), a, 4, (vm_address_t)out, &got) != KERN_SUCCESS || got < 4) return NO;
+    return YES;
+}
+
 static NSString *safeCStr(uintptr_t addr, size_t maxLen) {
     if (addr < 0x1000) return nil;
     char buf[64];
@@ -111,34 +126,147 @@ static NSString *klassNameOf(uintptr_t klassp) {
     return safeCStr(namep, 48);
 }
 
-#pragma mark - hex helpers
-
-static NSString *hexOf(NSData *d, NSUInteger maxLen) {
-    if (!d.length) return @"";
-    const uint8_t *b = d.bytes;
-    NSUInteger n = d.length < maxLen ? d.length : maxLen;
-    NSMutableString *s = [NSMutableString stringWithCapacity:n * 3];
-    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x ", b[i]];
+static NSString *hexBytes(const void *buf, size_t n) {
+    const uint8_t *b = (const uint8_t *)buf;
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
+    for (size_t i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
     return s;
 }
 
-static NSString *stringsOf(NSData *d, NSUInteger maxLen) {
-    if (!d.length) return @"";
-    const uint8_t *b = d.bytes;
-    NSUInteger n = d.length < maxLen ? d.length : maxLen;
-    NSMutableString *s = [NSMutableString string];
-    NSUInteger i = 0;
-    while (i < n) {
-        if (b[i] >= 0x20 && b[i] < 0x7f) {
-            NSUInteger st = i;
-            while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
-            if (i - st >= 4) {
-                NSString *t = [[NSString alloc] initWithBytes:b + st length:(i - st) encoding:NSUTF8StringEncoding];
-                if (t) [s appendFormat:@"%lx:%@ | ", (unsigned long)st, t];
-            }
-        } else i++;
+#pragma mark - roll object scan
+
+static uintptr_t gRegions[512];
+static uintptr_t gRegionSizes[512];
+static int gRegionCount;
+
+static void buildRegionCache(void) {
+    gRegionCount = 0;
+    vm_address_t addr = 0x1000;
+    for (int i = 0; i < 20000 && gRegionCount < 512; i++) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t objname = MACH_PORT_NULL;
+        vm_address_t region = addr;
+        kern_return_t kr = vm_region_64(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &count, &objname);
+        if (kr != KERN_SUCCESS || size == 0) break;
+        addr = region + size;
+        if (!(info.protection & VM_PROT_READ) || !(info.protection & VM_PROT_WRITE)) continue;
+        if (size < 65536) continue;
+        gRegions[gRegionCount] = (uintptr_t)region;
+        gRegionSizes[gRegionCount] = (uintptr_t)size;
+        gRegionCount++;
     }
+}
+
+static NSString *intArrayDesc(uintptr_t arr) {
+    if (arr < 0x1000) return @"(null)";
+    uint64_t len = 0;
+    if (!rd64(arr + 0x18, &len)) return @"(bad)";
+    if (len > 64) return [NSString stringWithFormat:@"len=%llu(big)", len];
+    NSMutableString *s = [NSMutableString stringWithFormat:@"len=%llu[", len];
+    for (uint64_t i = 0; i < len && i < 32; i++) {
+        uint32_t v = 0;
+        if (!rd32(arr + 0x20 + (uintptr_t)(i * 4), &v)) { [s appendString:@"?"]; break; }
+        [s appendFormat:@"%u,", v];
+    }
+    [s appendString:@"]"];
     return s;
+}
+
+static void scanForRollObjects(NSString *tag) {
+    if (!gRollKlass) return;
+    uintptr_t targets[2];
+    int nt = 0;
+    targets[nt++] = (uintptr_t)gRollKlass;
+    if (gSubKlass) targets[nt++] = (uintptr_t)gSubKlass;
+
+    if (gRegionCount == 0) buildRegionCache();
+
+    const vm_size_t CHUNK = 2 * 1024 * 1024;
+    uint8_t *buf = (uint8_t *)malloc(CHUNK);
+    if (!buf) return;
+
+    int hits = 0, logged = 0;
+    unsigned long long scanned = 0;
+    for (int r = 0; r < gRegionCount; r++) {
+        uintptr_t region = gRegions[r];
+        uintptr_t size = gRegionSizes[r];
+        for (uintptr_t off = 0; off < size; off += CHUNK) {
+            vm_size_t want = (size - off) < CHUNK ? (vm_size_t)(size - off) : CHUNK;
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), region + off, want, (vm_address_t)buf, &got) != KERN_SUCCESS) break;
+            scanned += got;
+            for (vm_size_t i = 0; i + 8 <= got; i += 8) {
+                uint64_t v = 0;
+                memcpy(&v, buf + i, 8);
+                if (v != targets[0] && !(nt > 1 && v == targets[1])) continue;
+                hits++;
+                if (logged >= 10) continue;
+                uintptr_t obj = (uintptr_t)(region + off + i);
+                uint64_t arrp = 0, arrp2 = 0, m64 = 0;
+                uint32_t m32 = 0;
+                rd32(obj + 0x78, &m32);
+                rd64(obj + 0x78, &m64);
+                rd64(obj + 0x80, &arrp);
+                rd64(obj + 0x10, &arrp2);
+                NSString *cls = klassNameOf((uintptr_t)v) ?: @"?";
+                uint8_t win[64];
+                vm_size_t wgot = 0;
+                vm_read_overwrite(mach_task_self(), obj + 0x60, sizeof(win), (vm_address_t)win, &wgot);
+                logged++;
+                logLine([NSString stringWithFormat:@"ROLLOBJ %@ cls=%@ obj=0x%lx m78=%u m64=%llu arr80=%p %@ arr10=%p %@ win=%@",
+                         tag, cls, (unsigned long)obj, m32, m64,
+                         (void *)arrp, intArrayDesc((uintptr_t)arrp),
+                         (void *)arrp2, intArrayDesc((uintptr_t)arrp2),
+                         wgot ? hexBytes(win, wgot) : @"-"]);
+            }
+        }
+        if (scanned > (1ULL << 31)) break;
+    }
+    free(buf);
+    logLine([NSString stringWithFormat:@"ROLLSCAN %@ hits=%d regions=%d scanned=%lluMB",
+             tag, hits, gRegionCount, scanned / (1024 * 1024)]);
+}
+
+#pragma mark - write() interpose: catch .ca writes
+
+static ssize_t my_write(int fd, const void *buf, size_t n);
+
+__attribute__((used)) static struct {
+    const void *replacement;
+    const void *replacee;
+} _interpose_write __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(uintptr_t)&my_write,
+    (const void *)(uintptr_t)&write
+};
+
+static NSString *gLastCaPath;
+
+static ssize_t my_write(int fd, const void *buf, size_t n) {
+    if (!gInHook) {
+        gInHook = 1;
+        char path[1024];
+        if (fcntl(fd, F_GETPATH, path) == 0 && path[0]) {
+            NSString *p = [NSString stringWithUTF8String:path];
+            if (p && [p.pathExtension.lowercaseString isEqualToString:@"ca"]) {
+                size_t hn = n < 96 ? n : 96;
+                logLine([NSString stringWithFormat:@"CAWRITE %@ n=%zu head=%@",
+                         p.lastPathComponent, n, hexBytes(buf, hn)]);
+                if (![gLastCaPath isEqualToString:p]) {
+                    gLastCaPath = p;
+                    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                        scanForRollObjects(@"wr1");
+                        usleep(200000);
+                        scanForRollObjects(@"wr2");
+                    });
+                }
+            }
+        }
+        gInHook = 0;
+    }
+    return write(fd, buf, n);
 }
 
 #pragma mark - .ca file scan
@@ -164,12 +292,6 @@ static void scanCaFiles(void) {
         return [a[@"mtime"] compare:b[@"mtime"]];
     }];
     logLine([NSString stringWithFormat:@"CA count=%lu", (unsigned long)cas.count]);
-    if (cas.count > 0 && cas.count <= 60) {
-        for (NSDictionary *e in cas) {
-            logLine([NSString stringWithFormat:@"CALIST %@ size=%llu mtime=%lld",
-                     e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
-        }
-    }
     for (NSInteger i = (NSInteger)cas.count - 1, k = 0; i >= 0 && k < 5; i--, k++) {
         NSDictionary *e = cas[i];
         logLine([NSString stringWithFormat:@"CANEW %@ size=%llu mtime=%lld",
@@ -250,7 +372,7 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network log (ALL hosts)
+#pragma mark - network log
 
 static NSData *drainStream(NSInputStream *st) {
     if (!st) return nil;
@@ -266,8 +388,9 @@ static NSData *drainStream(NSInputStream *st) {
     return d;
 }
 
-static BOOL isInterestingHost(NSString *h) {
-    return YES;
+static BOOL isImagePath(NSString *p) {
+    NSString *l = p.lowercaseString;
+    return [l hasSuffix:@".jpg"] || [l hasSuffix:@".png"] || [l hasSuffix:@".webp"];
 }
 
 static BOOL isActionPath(NSString *p) {
@@ -314,7 +437,7 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
-    if (!isInterestingHost(h)) return;
+    if (isImagePath(p)) return;
     if (p.length > 80) p = [p substringToIndex:80];
     NSUInteger bl = body.length ?: req.HTTPBody.length;
     logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu%@", req.HTTPMethod ?: @"?", h, p,
@@ -327,7 +450,7 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
 static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *e) {
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
-    if (!isInterestingHost(h)) return;
+    if (isImagePath(p)) return;
     if (p.length > 80) p = [p substringToIndex:80];
     NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
     logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
@@ -476,7 +599,7 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, NSSelectorFromString(@"webSocketTaskWithURL:"), (IMP)h_ws1, &o_ws1);
     swizzle(NSURLSession.class, NSSelectorFromString(@"webSocketTaskWithURL:protocols:"), (IMP)h_ws2, &o_ws2);
     swizzle(NSURLSession.class, NSSelectorFromString(@"webSocketTaskWithRequest:"), (IMP)h_ws3, &o_ws3);
-    logLine(@"net hooks installed (all hosts + websocket)");
+    logLine(@"net hooks installed");
 }
 
 static void setup(void) {
@@ -496,8 +619,11 @@ static void setup(void) {
         if (p_thread_attach) p_thread_attach(dom);
 
         gRollKlass = findClass("RollClientActionV2");
+        gSubKlass = findClass("RollSubResult");
         logLine([NSString stringWithFormat:@"RollClientActionV2 klass=%p selfcheck=%@",
                  gRollKlass, klassNameOf((uintptr_t)gRollKlass) ?: @"(null)"]);
+        logLine([NSString stringWithFormat:@"RollSubResult klass=%p selfcheck=%@",
+                 gSubKlass, klassNameOf((uintptr_t)gSubKlass) ?: @"(null)"]);
         gSetupDone = YES;
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"exc %@", e.reason]);
@@ -618,4 +744,6 @@ __attribute__((constructor)) static void start(void) {
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(0, 0), ^{ scanCaFiles(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(0, 0), ^{ buildRegionCache(); });
 }
