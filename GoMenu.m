@@ -6,6 +6,7 @@
 #import <mach-o/dyld.h>
 #import <time.h>
 #import <string.h>
+#import <stdio.h>
 
 static NSMutableString *gLog;
 
@@ -97,16 +98,85 @@ static NSString *hexOf(NSData *d, NSUInteger maxLen) {
     return s;
 }
 
-static NSString *ascOf(NSData *d, NSUInteger maxLen) {
-    if (!d.length) return @"";
-    const uint8_t *b = d.bytes;
-    NSUInteger n = d.length < maxLen ? d.length : maxLen;
-    NSMutableString *s = [NSMutableString stringWithCapacity:n];
-    for (NSUInteger i = 0; i < n; i++) {
-        uint8_t c = b[i];
-        [s appendFormat:@"%c", (c >= 0x20 && c < 0x7f) ? c : '.'];
+#pragma mark - full body dump to Documents
+
+static int gDumpN;
+
+static void dumpBodyToFile(NSData *body, NSString *tag) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    gDumpN++;
+    NSString *name = [NSString stringWithFormat:@"%@_%d_%lu.txt", tag, gDumpN, (unsigned long)body.length];
+    NSString *path = [docs stringByAppendingPathComponent:name];
+    const uint8_t *b = body.bytes;
+    size_t n = body.length;
+
+    NSMutableString *out = [NSMutableString stringWithCapacity:n * 3 + 4096];
+    [out appendFormat:@"# %@ len=%zu\n", tag, n];
+    [out appendString:@"## STRINGS\n"];
+    size_t i = 0;
+    while (i < n) {
+        if (b[i] >= 0x20 && b[i] < 0x7f) {
+            size_t s = i;
+            while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
+            if (i - s >= 4) {
+                NSString *str = [[NSString alloc] initWithBytes:b + s length:(i - s) encoding:NSUTF8StringEncoding];
+                if (str) [out appendFormat:@"%06zx %@\n", s, str];
+            }
+        } else i++;
     }
-    return s;
+    [out appendString:@"## HEX\n"];
+
+    size_t cap = n * 3 + (n / 16 + 2) * 10 + 64;
+    char *hex = malloc(cap);
+    if (hex) {
+        size_t p = 0;
+        static const char H[] = "0123456789abcdef";
+        for (size_t off = 0; off < n; off += 16) {
+            p += (size_t)snprintf(hex + p, cap - p, "%06zx ", off);
+            size_t lim = (n - off < 16) ? (n - off) : 16;
+            for (size_t k = 0; k < lim; k++) {
+                uint8_t c = b[off + k];
+                hex[p++] = H[c >> 4];
+                hex[p++] = H[c & 15];
+                hex[p++] = ' ';
+            }
+            hex[p++] = '\n';
+        }
+        hex[p] = 0;
+        NSString *hx = [NSString stringWithUTF8String:hex];
+        if (hx) [out appendString:hx];
+        free(hex);
+    }
+
+    NSError *err = nil;
+    BOOL ok = [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    logLine([NSString stringWithFormat:@"DUMP %@ ok=%d err=%ld", path, ok, (long)(err ? err.code : 0)]);
+}
+
+static void logBodySummary(NSData *body) {
+    const uint8_t *b = body.bytes;
+    NSUInteger n = body.length;
+    NSUInteger i = 0;
+    int shown = 0, rollHits = 0;
+    while (i < n) {
+        if (b[i] >= 0x20 && b[i] < 0x7f) {
+            NSUInteger s = i;
+            while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
+            NSUInteger len = i - s;
+            if (len >= 6) {
+                NSString *str = [[NSString alloc] initWithBytes:b + s length:len encoding:NSUTF8StringEncoding];
+                if (!str) continue;
+                if (shown < 40) {
+                    shown++;
+                    logLine([NSString stringWithFormat:@"STR %lu %@", (unsigned long)s,
+                             str.length > 70 ? [str substringToIndex:70] : str]);
+                }
+                NSString *low = str.lowercaseString;
+                if ([low containsString:@"roll"] || [low containsString:@"dice"]) rollHits++;
+            }
+        } else i++;
+    }
+    logLine([NSString stringWithFormat:@"bodystr shown=%d rollhits=%d (full in file)", shown, rollHits]);
 }
 
 #pragma mark - integrity hooks
@@ -180,7 +250,7 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - object scan (kept, no probe spam)
+#pragma mark - object scan
 
 static uintptr_t gProbed[64];
 static int gProbedN;
@@ -292,7 +362,7 @@ static NSData *drainStream(NSInputStream *st) {
     if (st.streamStatus == NSStreamStatusNotOpen) [st open];
     NSMutableData *d = [NSMutableData new];
     uint8_t buf[8192];
-    for (int i = 0; i < 4096; i++) {
+    for (int i = 0; i < 8192; i++) {
         NSInteger n = [st read:buf maxLength:sizeof(buf)];
         if (n <= 0) break;
         [d appendBytes:buf length:(NSUInteger)n];
@@ -315,8 +385,12 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
              (unsigned long)bl, fromStream ? @" (stream)" : @""]);
     if (body.length) {
         if (isActionPath(p)) {
-            logLine([NSString stringWithFormat:@"REQHEX %@", hexOf(body, 600)]);
-            logLine([NSString stringWithFormat:@"REQASC %@", ascOf(body, 600)]);
+            if (body.length > 200) {
+                dumpBodyToFile(body, @"req");
+                logBodySummary(body);
+            } else {
+                logLine([NSString stringWithFormat:@"REQHEX %@", hexOf(body, 240)]);
+            }
         } else {
             NSString *b = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
             if (b.length > 1200) b = [b substringToIndex:1200];
@@ -333,8 +407,7 @@ static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *
     logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
              (unsigned long)d.length, (long)(e ? e.code : 0)]);
     if (p.length && isActionPath(p)) {
-        logLine([NSString stringWithFormat:@"HEX %@", hexOf(d, 400)]);
-        logLine([NSString stringWithFormat:@"ASC %@", ascOf(d, 400)]);
+        logLine([NSString stringWithFormat:@"HEX %@", hexOf(d, 200)]);
         scheduleScans();
     }
 }
