@@ -31,14 +31,6 @@ static void logLine(NSString *s) {
     @synchronized (gFH) { [gFH writeData:d]; }
 }
 
-static void logBig(NSString *s) {
-    if (!gLog) gLog = [NSMutableString new];
-    [gLog appendString:s];
-    if (!gFH) return;
-    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
-    @synchronized (gFH) { [gFH writeData:d]; }
-}
-
 typedef void *Il2CppClass;
 typedef void *MethodInfo;
 
@@ -145,43 +137,50 @@ static NSString *stringsOf(NSData *d, NSUInteger maxLen) {
     return s;
 }
 
-#pragma mark - .ca file scan
+#pragma mark - .ca file scan (targeted)
 
 static void scanCaFiles(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *lib = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *tmp = NSTemporaryDirectory();
-    NSArray *roots = @[docs ?: @"", lib ?: @"", tmp ?: @""];
-    int nca = 0;
-    for (NSString *root in roots) {
-        if (!root.length) continue;
-        NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
-        NSString *rel;
-        int listed = 0;
-        while ((rel = [en nextObject])) {
-            NSString *full = [root stringByAppendingPathComponent:rel];
-            BOOL isDir = NO;
-            if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir) continue;
-            if (listed < 40) {
-                listed++;
-                NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
-                logLine([NSString stringWithFormat:@"FILE %@ size=%llu", rel,
-                         (unsigned long long)[at[NSFileSize] unsignedLongLongValue]]);
-            }
-            if ([rel hasSuffix:@".ca"] || [rel.pathExtension.lowercaseString isEqualToString:@"ca"]) {
-                nca++;
-                NSData *d = [NSData dataWithContentsOfFile:full];
-                logLine([NSString stringWithFormat:@"CA %@ size=%lu", rel, (unsigned long)d.length]);
-                if (d.length && d.length <= 200000) {
-                    logLine([NSString stringWithFormat:@"CAST %@", stringsOf(d, 4000)]);
-                    logLine([NSString stringWithFormat:@"CAHEX %@", hexOf(d, 1200)]);
-                }
-            }
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:docs];
+    NSString *rel;
+    NSMutableArray *cas = [NSMutableArray array];
+    while ((rel = [en nextObject])) {
+        if ([rel hasSuffix:@".ca"]) {
+            NSString *full = [docs stringByAppendingPathComponent:rel];
+            NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
+            NSDate *mt = at[NSFileModificationDate];
+            unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
+            [cas addObject:@{@"path": full, @"name": rel, @"size": @(sz), @"mtime": @(mt ? [mt timeIntervalSince1970] : 0)}];
         }
     }
-    logLine([NSString stringWithFormat:@"CA scan done count=%d", nca]);
-    updateStat([NSString stringWithFormat:@"ca files: %d", nca], UIColor.whiteColor);
+    [cas sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"mtime"] compare:b[@"mtime"]];
+    }];
+    logLine([NSString stringWithFormat:@"CA count=%lu", (unsigned long)cas.count]);
+    // log the newest 5 by name/size/mtime
+    for (NSInteger i = (NSInteger)cas.count - 1; i >= 0 && i >= (NSInteger)cas.count - 5; i--) {
+        NSDictionary *e = cas[i];
+        logLine([NSString stringWithFormat:@"CANEW %@ size=%llu mtime=%lld",
+                 e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
+    }
+    NSData *needle = [@"RollClientActionV2" dataUsingEncoding:NSUTF8StringEncoding];
+    int hits = 0;
+    for (NSDictionary *e in cas) {
+        NSData *d = [NSData dataWithContentsOfFile:e[@"path"]];
+        if (!d.length) continue;
+        NSRange r = [d rangeOfData:needle options:0 range:NSMakeRange(0, d.length)];
+        if (r.location != NSNotFound) {
+            hits++;
+            logLine([NSString stringWithFormat:@"CAROLL %@ size=%lu off=%lu", e[@"name"], (unsigned long)d.length, (unsigned long)r.location]);
+            NSUInteger from = r.location > 128 ? r.location - 128 : 0;
+            NSUInteger to = MIN(d.length, r.location + r.length + 512);
+            NSData *ctx = [d subdataWithRange:NSMakeRange(from, to - from)];
+            logLine([NSString stringWithFormat:@"CAROLLHEX %@", hexOf(ctx, 800)]);
+        }
+    }
+    logLine([NSString stringWithFormat:@"CA rollhits=%d", hits]);
+    updateStat([NSString stringWithFormat:@"ca: %lu roll:%d", (unsigned long)cas.count, hits], UIColor.whiteColor);
 }
 
 #pragma mark - integrity hooks
@@ -545,7 +544,7 @@ static void buildOverlay(void) {
         gWin = [[MMWindow alloc] initWithWindowScene:sc];
         gWin.windowLevel = UIWindowLevelAlert + 102;
         gWin.backgroundColor = UIColor.clearColor;
-        gWin.frame = CGRectMake(0, H - 218, 320, 132);
+        gWin.frame = CGRectMake(0, H - 258, 320, 132);
         gWin.rootViewController = [UIViewController new];
         gWin.hidden = NO;
 
@@ -558,7 +557,7 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:gLabel];
 
         gStat = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, 320, 44)];
-        gStat.text = @"ca files: ?";
+        gStat.text = @"ca: ?";
         gStat.textColor = UIColor.whiteColor;
         gStat.font = [UIFont boldSystemFontOfSize:16];
         gStat.textAlignment = NSTextAlignmentCenter;
@@ -575,10 +574,10 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:b];
 
         UIButton *m = [UIButton buttonWithType:UIButtonTypeSystem];
-        m.frame = CGRectMake(0, 88, 320, 44);
-        [m setTitle:@"MARK (tap to scan .ca files)" forState:UIControlStateNormal];
+        m.frame = CGRectMake(0, 88, 120, 44);
+        [m setTitle:@"MARK" forState:UIControlStateNormal];
         [m setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        m.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        m.titleLabel.font = [UIFont boldSystemFontOfSize:16];
         m.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
         [m addTarget:gBtn action:@selector(markTapped:) forControlEvents:UIControlEventTouchUpInside];
         [gWin.rootViewController.view addSubview:m];
