@@ -41,27 +41,28 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          keys = ["lootgenerator", "loottable", "lootgeneration", "diceservice", "diceroll",
-                  "rollservice", "dicevm", "rollaction", "rollclientaction", "rollsubresult",
-                  "randomservice", "seededrandom", "dicerandom", "dicecontroller", "lootroll"]
-          hits = []
+          want = ["LootGenerationContext", "LootGenerationOptions", "LootGenerator",
+                  "LootGeneratorStateDto", "LootGeneratorStateService", "LootGeneratorLookup",
+                  "LootGeneratorUnpacker", "LootGeneratorResult", "LootGeneratorDto",
+                  "DiceRollLogic", "DiceRollConfig", "RandomService", "SeededRandom",
+                  "RollModel", "RollSubResult", "RollClientActionV2"]
+          done = set()
           for i, l in enumerate(lines):
               m = re.search(r'\bclass\s+(\w+)', l)
-              if m and any(k in m.group(1).lower() for k in keys):
-                  hits.append((i, m.group(1)))
-          print("MATCHES", len(hits))
-          for i, n in hits[:120]:
-              print(i, n)
-          print("#### BODIES ####")
-          for i, n in hits[:14]:
+              if not m:
+                  continue
+              n = m.group(1)
+              if n in done or n not in want:
+                  continue
+              done.add(n)
               print("=" * 30, i, n)
-              for k in range(i, min(len(lines), i + 110)):
+              for k in range(i, min(len(lines), i + 130)):
                   print(lines[k][:190])
-          print("#### DICE_ROLL STRINGS ####")
-          c = 0
+          print("#### AROUND DICE_ROLL_CONTEXT ####")
           for i, l in enumerate(lines):
-              if "DICE_ROLL" in l and c < 40:
-                  print(i, l.strip()[:190])
-                  c += 1
+              if "DICE_ROLL_CONTEXT" in l:
+                  for k in range(max(0, i - 120), min(len(lines), i + 60)):
+                      print(lines[k][:190])
+                  break
           print("DONE")
           EOF
