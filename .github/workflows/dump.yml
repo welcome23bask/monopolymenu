@@ -44,7 +44,7 @@ jobs:
           hits = []
           for i, l in enumerate(lines):
               m = re.search(r'\b(?:class|struct|interface|enum)\s+(\w+)', l)
-              if m and "staterandom" in m.group(1).lower():
+              if m and "stateful" in m.group(1).lower():
                   hits.append((i, m.group(1)))
           print("MATCHES", len(hits))
           for i, n in hits:
@@ -52,7 +52,7 @@ jobs:
           print("#### BODIES ####")
           for i, n in hits:
               print("=" * 30, i, n)
-              for k in range(i, min(len(lines), i + 120)):
+              for k in range(i, min(len(lines), i + 130)):
                   print(lines[k][:190])
           print("DONE")
           EOF
