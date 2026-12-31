@@ -60,6 +60,34 @@ static void *findClass(const char *name) {
     return NULL;
 }
 
+#pragma mark - safe memory helpers (never crash: every read goes through vm_read_overwrite)
+
+static NSString *safeCStr(uintptr_t addr, size_t maxLen) {
+    if (addr < 0x1000) return nil;
+    char buf[64];
+    size_t n = maxLen < sizeof(buf) - 1 ? maxLen : sizeof(buf) - 1;
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), addr, n, (vm_address_t)buf, &got) != KERN_SUCCESS) return nil;
+    if (got == 0) return nil;
+    buf[got] = 0;
+    for (size_t i = 0; i < got; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == 0) break;
+        if (c < 0x20 || c > 0x7e) return nil;
+    }
+    return [NSString stringWithUTF8String:buf];
+}
+
+static NSString *klassNameOf(uintptr_t klassp) {
+    if (klassp < 0x100000000ULL) return nil;
+    uintptr_t namep = 0;
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), klassp + 0x10, 8, (vm_address_t)&namep, &got) != KERN_SUCCESS || got < 8) return nil;
+    return safeCStr(namep, 48);
+}
+
+#pragma mark - integrity hooks
+
 static void hookCloudKit(void) {
     @try {
         Class ck = NSClassFromString(@"CKContainer");
@@ -129,22 +157,71 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - object scan
+#pragma mark - object probe / scan
 
-static void dumpInstance(uintptr_t inst) {
-    uint8_t hdr[0x40];
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), inst + 0x60, 0x40, (vm_address_t)hdr, &got) != KERN_SUCCESS || got < 0x40) {
-        logLine([NSString stringWithFormat:@"inst=%p unreadable", (void *)inst]);
-        return;
+static uintptr_t gProbed[32];
+static int gProbedN;
+
+static BOOL alreadyProbed(uintptr_t a) {
+    for (int i = 0; i < gProbedN; i++) if (gProbed[i] == a) return YES;
+    return NO;
+}
+static void markProbed(uintptr_t a) { if (gProbedN < 32) gProbed[gProbedN++] = a; }
+
+// Read a pointer field, resolve the pointee's class name.
+static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr, uintptr_t *outObj) {
+    uintptr_t p = 0;
+    vm_size_t g = 0;
+    if (vm_read_overwrite(mach_task_self(), inst + off, 8, (vm_address_t)&p, &g) != KERN_SUCCESS || g < 8) return nil;
+    if (p < 0x100000000ULL) return nil;
+    uintptr_t kp = 0;
+    if (vm_read_overwrite(mach_task_self(), p, 8, (vm_address_t)&kp, &g) != KERN_SUCCESS || g < 8) return nil;
+    NSString *kn = klassNameOf(kp);
+    if (!kn) return nil;
+    if (outPtr) *outPtr = p;
+    if (outObj) *outObj = kp;
+    return kn;
+}
+
+// If the pointee is an Int32[] with 1..8 entries all in 1..6, return the dice text.
+static NSString *diceInField(uintptr_t inst, int off) {
+    uintptr_t p = 0;
+    NSString *kn = fieldKlassName(inst, off, &p, NULL);
+    if (![kn containsString:@"Int32"]) return nil;
+    vm_size_t g = 0;
+    int32_t len = 0;
+    if (vm_read_overwrite(mach_task_self(), p + 0x18, 4, (vm_address_t)&len, &g) != KERN_SUCCESS || g < 4) return nil;
+    if (len < 1 || len > 8) return nil;
+    int32_t v[8] = {0};
+    if (vm_read_overwrite(mach_task_self(), p + 0x20, 4 * len, (vm_address_t)v, &g) != KERN_SUCCESS) return nil;
+    for (int i = 0; i < len; i++) if (v[i] < 1 || v[i] > 6) return nil;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"NEXT ROLL: "];
+    for (int i = 0; i < len; i++) [s appendFormat:@"%d ", v[i]];
+    return s;
+}
+
+// Print every pointer field of an instance with the pointee's class name, plus any Int32[] contents.
+static void probeInstance(uintptr_t inst) {
+    NSMutableString *s = [NSMutableString string];
+    for (int off = 0x10; off <= 0xF0; off += 8) {
+        uintptr_t p = 0;
+        NSString *kn = fieldKlassName(inst, off, &p, NULL);
+        if (!kn) continue;
+        [s appendFormat:@"%03x=%p:%@ ", off, (void *)p, kn];
+        if ([kn containsString:@"Int32"]) {
+            vm_size_t g = 0;
+            int32_t len = 0;
+            if (vm_read_overwrite(mach_task_self(), p + 0x18, 4, (vm_address_t)&len, &g) == KERN_SUCCESS && len > 0 && len <= 16) {
+                int32_t v[16] = {0};
+                if (vm_read_overwrite(mach_task_self(), p + 0x20, 4 * len, (vm_address_t)v, &g) == KERN_SUCCESS) {
+                    [s appendFormat:@"len=%d[", len];
+                    for (int i = 0; i < len; i++) [s appendFormat:@"%d ", v[i]];
+                    [s appendString:@"] "];
+                }
+            }
+        }
     }
-    NSMutableString *h = [NSMutableString string];
-    for (int i = 0; i < 0x40; i += 8) {
-        uintptr_t v;
-        memcpy(&v, hdr + i, 8);
-        [h appendFormat:@"%03x=%016lx ", 0x60 + i, (unsigned long)v];
-    }
-    logLine([NSString stringWithFormat:@"inst=%p %@", (void *)inst, h]);
+    logLine([NSString stringWithFormat:@"probe inst=%p %@", (void *)inst, s]);
 }
 
 static void scanForRollAction(void) {
@@ -156,7 +233,7 @@ static void scanForRollAction(void) {
     if (!buf) { gScanning = NO; return; }
     vm_address_t addr = 0;
     vm_size_t size = 0;
-    int found = 0, checked = 0, dumped = 0;
+    int found = 0, checked = 0;
     while (1) {
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t ic = VM_REGION_BASIC_INFO_COUNT_64;
@@ -175,30 +252,16 @@ static void scanForRollAction(void) {
                         if (*(uintptr_t *)(buf + off) == (uintptr_t)klass) {
                             checked++;
                             uintptr_t inst = (uintptr_t)(a + off);
-                            if (dumped < 6) {
-                                dumpInstance(inst);
-                                dumped++;
+                            if (!alreadyProbed(inst)) {
+                                markProbed(inst);
+                                probeInstance(inst);
                             }
-                            uintptr_t arrp = 0;
-                            vm_size_t g2 = 0;
-                            if (vm_read_overwrite(mach_task_self(), inst + 0x80, 8, (vm_address_t)&arrp, &g2) == KERN_SUCCESS && arrp) {
-                                int32_t len = 0;
-                                if (vm_read_overwrite(mach_task_self(), arrp + 0x18, 4, (vm_address_t)&len, &g2) == KERN_SUCCESS &&
-                                    len >= 1 && len <= 4) {
-                                    int32_t vals[4] = {0};
-                                    if (vm_read_overwrite(mach_task_self(), arrp + 0x20, 4 * len, (vm_address_t)vals, &g2) == KERN_SUCCESS) {
-                                        BOOL ok = YES;
-                                        NSMutableString *s = [NSMutableString stringWithString:@"NEXT ROLL: "];
-                                        for (int i = 0; i < len; i++) {
-                                            if (vals[i] < 1 || vals[i] > 6) { ok = NO; break; }
-                                            [s appendFormat:@"%d ", vals[i]];
-                                        }
-                                        if (ok) {
-                                            logLine([NSString stringWithFormat:@"%@ inst=%p arr=%p", s, (void *)inst, (void *)arrp]);
-                                            updateLabel(s);
-                                            found++;
-                                        }
-                                    }
+                            for (int f = 0x10; f <= 0xF0; f += 8) {
+                                NSString *d = diceInField(inst, f);
+                                if (d) {
+                                    logLine([NSString stringWithFormat:@"%@ inst=%p off=%03x", d, (void *)inst, f]);
+                                    updateLabel(d);
+                                    found++;
                                 }
                             }
                         }
@@ -215,27 +278,60 @@ static void scanForRollAction(void) {
     gScanning = NO;
 }
 
-static void triggerScan(void) {
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForRollAction(); });
+static volatile int gPendingScans;
+
+static void scheduleScans(void) {
+    if (gPendingScans > 12) return;
+    for (int i = 1; i <= 8; i++) {
+        gPendingScans++;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * i * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(0, 0), ^{
+            scanForRollAction();
+            gPendingScans--;
+        });
+    }
 }
 
 #pragma mark - network log
+
+static NSString *bodyText(NSData *d, NSUInteger maxLen) {
+    if (!d.length) return @"";
+    NSString *b = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!b) return @"(binary)";
+    if (b.length > maxLen) b = [[b substringToIndex:maxLen] stringByAppendingString:@"…"];
+    return b;
+}
 
 static void logReq(NSURLRequest *req, NSData *body) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
     if (p.length > 80) p = [p substringToIndex:80];
-    logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, p]);
-    if ([p containsString:@"clientactionsequences"]) {
-        logLine(@"triggering roll scan");
-        triggerScan();
+    logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu", req.HTTPMethod ?: @"?", h, p, (unsigned long)(body.length ?: req.HTTPBody.length)]);
+    if (body.length || req.HTTPBody.length) {
+        NSData *b = body.length ? body : req.HTTPBody;
+        logLine([NSString stringWithFormat:@"REQBODY %@", bodyText(b, 1200)]);
+    }
+}
+
+static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *e) {
+    NSString *h = req.URL.host ?: @"";
+    NSString *p = req.URL.path ?: @"";
+    if (p.length > 80) p = [p substringToIndex:80];
+    NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+    logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
+             (unsigned long)d.length, (long)(e ? e.code : 0)]);
+    if (p.length && ([p containsString:@"clientactionsequences"] || [p containsString:@"roll"] || [p containsString:@"dice"])) {
+        logLine([NSString stringWithFormat:@"BODY %@", bodyText(d, 1800)]);
+        scheduleScans();
     }
 }
 
 @interface MMDlg : NSProxy
 {
     id _t;
+    NSMutableData *_acc;
+    NSURLSessionTask *_accTask;
 }
 + (instancetype)wrap:(id)t;
 @end
@@ -253,13 +349,17 @@ static void logReq(NSURLRequest *req, NSData *body) {
 - (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
 
 - (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d {
+    @synchronized (self) {
+        if (_accTask != t) { _accTask = t; _acc = [NSMutableData new]; }
+        if (d) [_acc appendData:d];
+    }
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
 }
 
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
-    NSHTTPURLResponse *r = (NSHTTPURLResponse *)t.response;
-    if (r.statusCode == 403)
-        logLine([NSString stringWithFormat:@"DONE 403 %@%@", t.originalRequest.URL.host ?: @"", t.originalRequest.URL.path ?: @""]);
+    NSData *body = nil;
+    @synchronized (self) { if (_accTask == t) body = [_acc copy]; }
+    logResp(t.originalRequest, t.response, body, e);
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s task:t didCompleteWithError:e];
 }
 @end
@@ -267,18 +367,19 @@ static void logReq(NSURLRequest *req, NSData *body) {
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url;
 
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    logReq(req, nil);
+    logReq(req, req.HTTPBody);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        logResp(req, r, d, e);
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
 }
 static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
-    logReq(req, nil);
+    logReq(req, req.HTTPBody);
     return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
 }
 static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
-    logReq(req, nil);
+    logReq(req, req.HTTPBody);
     return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
@@ -334,7 +435,8 @@ static void setup(void) {
         if (p_thread_attach) p_thread_attach(dom);
 
         gRollKlass = findClass("RollClientActionV2");
-        logLine([NSString stringWithFormat:@"RollClientActionV2 klass=%p", gRollKlass]);
+        logLine([NSString stringWithFormat:@"RollClientActionV2 klass=%p selfcheck=%@",
+                 gRollKlass, klassNameOf((uintptr_t)gRollKlass) ?: @"(null)"]);
         gSetupDone = YES;
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"exc %@", e.reason]);
