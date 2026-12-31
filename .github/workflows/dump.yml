@@ -5,24 +5,48 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: get ipa
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download clean -p '*.ipa' -D .
-      - name: unpack
-        run: |
-          mkdir -p work
-          cd work
-          unzip -q ../*.ipa
-          cd ..
-      - name: const
+      - name: sim
         run: |
           python3 - <<'EOF'
-          import glob, struct
-          path = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")[0]
-          data = open(path, "rb").read()
-          for off in (0x6451620, 0x6451618, 0x6451628):
-              b = data[off:off+8]
-              print(hex(off), b.hex(), [hex(x) for x in struct.unpack("<II", b)])
+          MASK = 0xFFFFFFFF
+          def xs(s):
+              s ^= (s << 13) & MASK
+              s ^= (s >> 17)
+              s ^= (s << 5) & MASK
+              return s & MASK
+          def build(seed):
+              Q = [0]*16
+              s = seed & MASK
+              for i in range(16):
+                  s = xs(s)
+                  Q[i] = s
+              Q[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
+              return Q, 362436, 15
+          def cmwc(st):
+              Q, c, i = st
+              i = (i + 1) & 15
+              t = Q[i] * 0x1d0a0f6e + c
+              c = (t >> 32) & MASK
+              x = (t & MASK) + c
+              if c > x:
+                  c += 1
+                  x += 1
+              x &= MASK
+              c &= MASK
+              Q[i] = (0xFFFFFFFE - x) & MASK
+              return Q[i], (Q, c, i)
+          def die(v):
+              return 1 + ((v * 6) >> 32)
+          seed = 18446744072600298928 ^ 1
+          st = build(seed)
+          vals = []
+          for k in range(1, 81):
+              v, st = cmwc(st)
+              vals.append(v)
+          print("SEED", seed)
+          for k in range(60, 80, 2):
+              a = die(vals[k])
+              b = die(vals[k+1])
+              print("call", k+1, k+2, "->", a, b)
           print("DONE")
           EOF
