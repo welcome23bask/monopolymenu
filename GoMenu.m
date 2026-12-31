@@ -48,6 +48,7 @@ static void *(*p_class_get_method_from_name)(void *klass, const char *name, int 
 static void (*p_thread_attach)(void *domain);
 
 static UILabel *gLabel;
+static UILabel *gStat;
 static UIWindow *gWin;
 static BOOL gSetupDone;
 static void *gRollKlass;
@@ -55,6 +56,15 @@ static volatile BOOL gScanning;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
+}
+
+static void updateStat(NSString *t, UIColor *c) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gStat) {
+            gStat.text = t;
+            if (c) gStat.textColor = c;
+        }
+    });
 }
 
 static void *findClass(const char *name) {
@@ -392,9 +402,11 @@ static void handleActionBody(NSData *body) {
         NSUInteger to = MIN(body.length, r.location + r.length + 400);
         NSData *ctx = [body subdataWithRange:NSMakeRange(from, to - from)];
         logLine([NSString stringWithFormat:@"ROLLHEX %@", hexOf(ctx, 700)]);
+        updateStat(@"last roll: REAL ✓", UIColor.greenColor);
         dumpBodyInline(body, @"roll");
     } else {
         logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
+        updateStat(@"last roll: scripted", [UIColor colorWithRed:1.0 green:0.6 blue:0.0 alpha:1.0]);
     }
 }
 
@@ -636,7 +648,7 @@ static void buildOverlay(void) {
         gWin = [[MMWindow alloc] initWithWindowScene:sc];
         gWin.windowLevel = UIWindowLevelAlert + 102;
         gWin.backgroundColor = UIColor.clearColor;
-        gWin.frame = CGRectMake(0, H - 130, 320, 44);
+        gWin.frame = CGRectMake(0, H - 174, 320, 88);
         gWin.rootViewController = [UIViewController new];
         gWin.hidden = NO;
 
@@ -647,6 +659,14 @@ static void buildOverlay(void) {
         gLabel.textAlignment = NSTextAlignmentCenter;
         gLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
         [gWin.rootViewController.view addSubview:gLabel];
+
+        gStat = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, 320, 44)];
+        gStat.text = @"last roll: -";
+        gStat.textColor = [UIColor colorWithRed:1.0 green:0.6 blue:0.0 alpha:1.0];
+        gStat.font = [UIFont boldSystemFontOfSize:16];
+        gStat.textAlignment = NSTextAlignmentCenter;
+        gStat.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+        [gWin.rootViewController.view addSubview:gStat];
 
         gBtn = [MMBtn new];
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
