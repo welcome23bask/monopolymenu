@@ -9,7 +9,6 @@
 #import <unistd.h>
 #import <sys/time.h>
 #import <Security/Security.h>
-#import <zlib.h>
 
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
@@ -19,6 +18,7 @@ static NSMutableSet *gSeenCa;
 static NSMutableDictionary *gFileSnap;
 static NSMutableDictionary *gKeySnap;
 static NSMutableArray *gBodies;
+static NSMutableArray *gTable;
 static int gCaCount;
 static int gKeyCount;
 static int gRollCount;
@@ -41,7 +41,15 @@ static void logInit(void) {
     gFileSnap = [NSMutableDictionary new];
     gKeySnap = [NSMutableDictionary new];
     gBodies = [NSMutableArray new];
-    gRollCount = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"MMRollCount"];
+    gRollCount = 0;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *t = [ud stringForKey:@"MMTable"];
+    gTable = [NSMutableArray new];
+    if (t.length) {
+        for (NSString *s in [t componentsSeparatedByString:@"|"]) {
+            if (s.length) [gTable addObject:s];
+        }
+    }
 }
 
 static void logLine(NSString *s) {
@@ -73,12 +81,19 @@ static void updateStat(NSString *t, UIColor *c) {
     });
 }
 
+static void saveTable(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setObject:[gTable componentsJoinedByString:@"|"] forKey:@"MMTable"];
+    [ud setInteger:gRollCount forKey:@"MMRollCount"];
+    [ud synchronize];
+}
+
 static void refreshPrediction(void) {
-    if (gD1 > 0 && gD2 > 0)
-        updateLabel([NSString stringWithFormat:@"ROLL #%d: %d,%d", gRollCount, gD1, gD2]);
-    else
-        updateLabel([NSString stringWithFormat:@"ROLL #%d", gRollCount]);
-    updateStat([NSString stringWithFormat:@"ca: %d", gCaCount], UIColor.whiteColor);
+    NSString *next = @"?";
+    if (gRollCount < (int)gTable.count) next = gTable[gRollCount];
+    updateLabel([NSString stringWithFormat:@"NEXT: %@  (#%d)", next, gRollCount + 1]);
+    updateStat([NSString stringWithFormat:@"learned: %lu  ca: %d",
+                (unsigned long)gTable.count, gCaCount], UIColor.whiteColor);
 }
 
 #pragma mark - helpers
@@ -117,15 +132,6 @@ static NSData *xorData(NSData *d, uint8_t k) {
     uint8_t *p = o.mutableBytes;
     for (NSUInteger i = 0; i < n; i++) p[i] = (uint8_t)(s[i] ^ k);
     return o;
-}
-
-static BOOL containsStr(const uint8_t *b, NSUInteger n, const char *s) {
-    size_t sl = strlen(s);
-    if (sl == 0 || n < sl) return NO;
-    for (NSUInteger i = 0; i + sl <= n; i++) {
-        if (memcmp(b + i, s, sl) == 0) return YES;
-    }
-    return NO;
 }
 
 #pragma mark - protobuf helpers
@@ -258,7 +264,7 @@ static void dumpCaProto(NSString *name, NSData *raw) {
         int off = 5;
         int k = detectKeyOff(raw, &off);
         if (k < 0) {
-            logLine([NSString stringWithFormat:@"CARAW %@ %@", name, hexStr(raw, 128)]);
+            logLine([NSString stringWithFormat:@"CARAW %@ %@", name, hexStr(raw, 64)]);
             return;
         }
         NSData *dec = xorData(raw, (uint8_t)k);
@@ -267,14 +273,18 @@ static void dumpCaProto(NSString *name, NSData *raw) {
         NSMutableString *out = [NSMutableString string];
         int cnt = 0;
         walkProto(b + off, n - (NSUInteger)off, 0, out, &cnt);
-        logLine([NSString stringWithFormat:@"CAKEY %@ 0x%02x off=%d", name, k, off]);
         logLine([NSString stringWithFormat:@"CAPROTO %@ %@", name, out]);
-        if (containsStr(b, n, "RollClientActionV2"))
-            logLine([NSString stringWithFormat:@"CAROLL %@", name]);
         int d1 = 0, d2 = 0;
         if (scanDice(b + off, n - (NSUInteger)off, 0, &d1, &d2)) {
-            logLine([NSString stringWithFormat:@"DICE %@ %d,%d", name, d1, d2]);
+            NSString *pair = [NSString stringWithFormat:@"%d,%d", d1, d2];
+            logLine([NSString stringWithFormat:@"DICE %@ %@", name, pair]);
             gD1 = d1; gD2 = d2;
+            if (gRollCount >= 1) {
+                while ((int)gTable.count < gRollCount) [gTable addObject:@"?"];
+                gTable[gRollCount - 1] = pair;
+                saveTable();
+                logLine([NSString stringWithFormat:@"LEARN #%d = %@", gRollCount, pair]);
+            }
             refreshPrediction();
         }
     } @catch (NSException *e) {
@@ -328,12 +338,15 @@ static void pollDefaults(void) {
         } else if (cur > gLastGo) {
             gRollCount += (int)(cur - gLastGo);
             gLastGo = (int)cur;
-            [[NSUserDefaults standardUserDefaults] setInteger:gRollCount forKey:@"MMRollCount"];
-            [[NSUserDefaults standardUserDefaults] synchronize];
             logLine([NSString stringWithFormat:@"ROLLCOUNT %d", gRollCount]);
             refreshPrediction();
         } else if (cur < gLastGo) {
             gLastGo = (int)cur;
+            if (cur == 0) {
+                gRollCount = 0;
+                logLine(@"SESSION reset 0");
+                refreshPrediction();
+            }
         }
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"PREF exc %@", e.reason]);
@@ -466,7 +479,7 @@ static void pollFiles(void) {
     }
 }
 
-#pragma mark - keychain diff (filtered to the game)
+#pragma mark - keychain diff
 
 static BOOL keyInteresting(NSString *key) {
     NSString *k = key.lowercaseString;
@@ -802,7 +815,7 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (both header offsets)");
+    logLine(@"net hooks installed (self-learning table)");
 }
 
 @interface MMBtn : NSObject
@@ -830,9 +843,9 @@ static void installNetHooks(void) {
 }
 - (void)resetTapped:(id)s {
     gRollCount = 0;
-    [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:@"MMRollCount"];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    logLine(@"ROLLCOUNT reset 0");
+    [gTable removeAllObjects];
+    saveTable();
+    logLine(@"TABLE cleared");
     refreshPrediction();
 }
 @end
@@ -878,7 +891,7 @@ static void buildOverlay(void) {
         gWin.hidden = NO;
 
         gLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 240, 44)];
-        gLabel.text = @"ROLL #-";
+        gLabel.text = @"NEXT: ?";
         gLabel.textColor = UIColor.greenColor;
         gLabel.font = [UIFont boldSystemFontOfSize:20];
         gLabel.textAlignment = NSTextAlignmentCenter;
@@ -913,7 +926,7 @@ static void buildOverlay(void) {
 
         UIButton *r = [UIButton buttonWithType:UIButtonTypeSystem];
         r.frame = CGRectMake(110, 88, 100, 44);
-        [r setTitle:@"RESET" forState:UIControlStateNormal];
+        [r setTitle:@"CLEAR" forState:UIControlStateNormal];
         [r setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         r.titleLabel.font = [UIFont boldSystemFontOfSize:16];
         r.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
@@ -929,7 +942,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE20 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE21 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
