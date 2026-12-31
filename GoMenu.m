@@ -13,7 +13,7 @@
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
-static NSMutableDictionary *gPrevCa;
+static NSMutableArray *gRecent;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -22,7 +22,7 @@ static void logInit(void) {
     [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
     [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
-    gPrevCa = [NSMutableDictionary new];
+    gRecent = [NSMutableArray new];
 }
 
 static void logLine(NSString *s) {
@@ -61,7 +61,7 @@ static NSString *hexBytes(const void *buf, size_t n) {
     return s;
 }
 
-static void diffData(NSData *a, NSData *b, NSString *name) {
+static void diffData(NSData *a, NSData *b, NSString *name, NSString *prevName) {
     const uint8_t *pa = a.bytes, *pb = b.bytes;
     NSUInteger n = MIN(a.length, b.length);
     int total = 0;
@@ -69,13 +69,14 @@ static void diffData(NSData *a, NSData *b, NSString *name) {
     for (NSUInteger i = 0; i < n; i++) {
         if (pa[i] != pb[i]) {
             total++;
-            if (total <= 120) [s appendFormat:@"%lu:%02x>%02x ", (unsigned long)i, pa[i], pb[i]];
+            if (total <= 100) [s appendFormat:@"%lu:%02x>%02x ", (unsigned long)i, pa[i], pb[i]];
         }
     }
-    logLine([NSString stringWithFormat:@"CADIFF %@ size=%lu total=%d %@", name, (unsigned long)n, total, s]);
+    logLine([NSString stringWithFormat:@"CADIFF %@ vs %@ size=%lu/%lu total=%d %@",
+             name, prevName, (unsigned long)a.length, (unsigned long)b.length, total, s]);
 }
 
-#pragma mark - .ca watcher (100 ms) + diff
+#pragma mark - .ca watcher (100 ms) + closest-size diff
 
 static void startCaWatcher(void) {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
@@ -106,13 +107,25 @@ static void startCaWatcher(void) {
                     NSData *d = [NSData dataWithContentsOfFile:full];
                     logLine([NSString stringWithFormat:@"CANEWFILE count=%d name=%@ size=%lu",
                              count, newestName, (unsigned long)d.length]);
-                    NSData *prev = gPrevCa[@(d.length)];
-                    if (prev && prev.length == d.length) {
-                        diffData(prev, d, newestName);
-                    } else {
-                        logLine([NSString stringWithFormat:@"CADIFF %@ first-of-size=%lu", newestName, (unsigned long)d.length]);
+                    if (d.length >= 64) {
+                        logLine([NSString stringWithFormat:@"CAHEAD %@ %@", newestName, hexBytes(d.bytes, 64)]);
                     }
-                    gPrevCa[@(d.length)] = d;
+                    NSData *best = nil;
+                    NSString *bestName = nil;
+                    NSUInteger bestDelta = 3001;
+                    for (NSDictionary *r in gRecent) {
+                        NSData *d2 = r[@"data"];
+                        long diff = (long)d2.length - (long)d.length;
+                        if (diff < 0) diff = -diff;
+                        if ((NSUInteger)diff < bestDelta) { bestDelta = (NSUInteger)diff; best = d2; bestName = r[@"name"]; }
+                    }
+                    if (best) {
+                        diffData(best, d, newestName, bestName);
+                    } else {
+                        logLine([NSString stringWithFormat:@"CADIFF %@ no-match size=%lu", newestName, (unsigned long)d.length]);
+                    }
+                    [gRecent addObject:@{@"name": newestName, @"data": d}];
+                    while (gRecent.count > 10) [gRecent removeObjectAtIndex:0];
                 }
             }
         }
@@ -533,7 +546,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=DIFF1 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=DIFF2 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
