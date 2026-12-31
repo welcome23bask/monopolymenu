@@ -1,6 +1,5 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <time.h>
@@ -17,10 +16,8 @@ static NSMutableDictionary *gWatched;
 static NSMutableSet *gSeenCa;
 static NSMutableDictionary *gFileSnap;
 static NSMutableDictionary *gKeySnap;
-static NSMutableArray *gBodies;
 static int gCaCount;
 static int gKeyCount;
-static int gInnerDepth;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -37,7 +34,6 @@ static void logInit(void) {
     gSeenCa = [NSMutableSet new];
     gFileSnap = [NSMutableDictionary new];
     gKeySnap = [NSMutableDictionary new];
-    gBodies = [NSMutableArray new];
 }
 
 static void logLine(NSString *s) {
@@ -108,64 +104,6 @@ static NSString *shortPathOf(NSString *p) {
     return p ?: @"";
 }
 
-#pragma mark - body store
-
-static void storeBody(NSString *tag, NSData *d) {
-    if (!d.length) return;
-    @synchronized (gBodies) {
-        [gBodies addObject:@{@"tag": tag, @"d": d}];
-        while (gBodies.count > 12) [gBodies removeObjectAtIndex:0];
-    }
-}
-
-static BOOL wantsFullBody(NSString *p) {
-    return [p containsString:@"clientactionsequences"] ||
-           [p containsString:@"get-state"] ||
-           [p containsString:@"boards/datav2"] ||
-           [p containsString:@"user-state"];
-}
-
-static void logBody(NSString *tag, NSString *path, NSData *d) {
-    if (!d) return;
-    if (wantsFullBody(path)) {
-        if (d.length <= 20000)
-            logLine([NSString stringWithFormat:@"BODY %@ len=%lu hex=%@",
-                     tag, (unsigned long)d.length, hexStr(d, d.length)]);
-        else
-            logLine([NSString stringWithFormat:@"BODY %@ len=%lu head=%@ tail=%@",
-                     tag, (unsigned long)d.length, hexStr(d, 4096), hexRange(d, d.length - 512, 512)]);
-    } else {
-        logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@",
-                 tag, (unsigned long)d.length, hexStr(d, 64)]);
-    }
-}
-
-static void compareCa(NSString *n, NSData *d) {
-    NSArray *snap;
-    @synchronized (gBodies) { snap = [gBodies copy]; }
-    for (NSDictionary *b in snap) {
-        NSData *bd = b[@"d"];
-        NSString *tag = b[@"tag"];
-        if (!bd.length) continue;
-        if (bd.length == d.length) {
-            const uint8_t *x = bd.bytes, *y = d.bytes;
-            int same = 1, xorOk = 1, xorv = -1, addOk = 1, addv = -1;
-            for (NSUInteger i = 0; i < d.length; i++) {
-                if (x[i] != y[i]) same = 0;
-                int xv = x[i] ^ y[i];
-                if (i == 0) xorv = xv; else if (xv != xorv) xorOk = 0;
-                int av = (int)y[i] - (int)x[i];
-                if (i == 0) addv = av; else if (av != addv) addOk = 0;
-            }
-            logLine([NSString stringWithFormat:@"CAMATCH %@ vs %@ sameLen=%lu equal=%d xorConst=%d xorVal=%d addConst=%d addVal=%d",
-                     n, tag, (unsigned long)d.length, same, xorOk, xorv, addOk, addv]);
-        } else if (labs((long)bd.length - (long)d.length) < 500) {
-            logLine([NSString stringWithFormat:@"CALEN %@ sz=%lu vs %@ sz=%lu",
-                     n, (unsigned long)d.length, tag, (unsigned long)bd.length]);
-        }
-    }
-}
-
 #pragma mark - pref watcher (every key)
 
 static void pollDefaults(void) {
@@ -185,7 +123,7 @@ static void pollDefaults(void) {
     }
 }
 
-#pragma mark - .ca watcher
+#pragma mark - .ca watcher (full byte dump)
 
 static void pollCa(void) {
     @try {
@@ -204,10 +142,9 @@ static void pollCa(void) {
             logLine([NSString stringWithFormat:@"CANEW %@ size=%llu", n, sz]);
             NSData *d = [NSData dataWithContentsOfFile:full];
             if (d.length) {
-                logLine([NSString stringWithFormat:@"CAHEAD %@ %@", n, hexRange(d, 0, 160)]);
+                logLine([NSString stringWithFormat:@"CAHEAD %@ %@", n, hexRange(d, 0, 1024)]);
                 logLine([NSString stringWithFormat:@"CATAIL %@ %@", n,
-                         hexRange(d, d.length > 80 ? d.length - 80 : 0, 80)]);
-                compareCa(n, d);
+                         hexRange(d, d.length > 256 ? d.length - 256 : 0, 256)]);
             }
         }
         for (NSString *n in gSeenCa.allObjects) {
@@ -465,7 +402,7 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network (observer swizzles only)
+#pragma mark - network (observer swizzles only, no interception)
 
 static BOOL isInterestingHost(NSString *h) {
     return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
@@ -473,7 +410,6 @@ static BOOL isInterestingHost(NSString *h) {
 
 static void logReq(NSURLRequest *req, NSString *via) {
     if (!req) return;
-    if ([NSURLProtocol propertyForKey:@"mm_inner" inRequest:req]) return;
     NSString *h = req.URL.host ?: @"";
     if (!isInterestingHost(h)) return;
     logLine([NSString stringWithFormat:@"REQ[%@] %@ %@%@",
@@ -491,9 +427,8 @@ static void handleResponseBody(NSURLRequest *req, NSData *d, NSURLResponse *r, N
         return;
     }
     if (d.length) {
-        NSString *tag = [NSString stringWithFormat:@"RESP:%@", shortPathOf(p)];
-        storeBody(tag, d);
-        logBody(tag, p, d);
+        logLine([NSString stringWithFormat:@"BODY RESP:%@ len=%lu head=%@",
+                 shortPathOf(p), (unsigned long)d.length, hexStr(d, 128)]);
     }
 }
 
@@ -502,95 +437,9 @@ static void handleRequestBody(NSURLRequest *req, NSData *data) {
     NSString *h = req.URL.host ?: @"";
     if (!isInterestingHost(h)) return;
     NSString *p = req.URL.path ?: @"";
-    NSString *tag = [NSString stringWithFormat:@"REQ:%@", shortPathOf(p)];
-    storeBody(tag, data);
-    logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@",
-             tag, (unsigned long)data.length, hexStr(data, 64)]);
+    logLine([NSString stringWithFormat:@"BODYS REQ:%@ len=%lu head=%@",
+             shortPathOf(p), (unsigned long)data.length, hexStr(data, 64)]);
 }
-
-#pragma mark - NSURLProtocol (leaves the game's delegate untouched)
-
-static NSURLSession *gInner;
-
-static NSURLSession *innerSession(void) {
-    if (gInner) return gInner;
-    NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    c.protocolClasses = @[];
-    gInnerDepth++;
-    gInner = [NSURLSession sessionWithConfiguration:c];
-    gInnerDepth--;
-    return gInner;
-}
-
-@interface MMProto : NSURLProtocol
-@property (nonatomic, strong) NSURLSessionDataTask *task;
-@end
-
-@implementation MMProto
-
-+ (BOOL)canInitWithRequest:(NSURLRequest *)request {
-    NSString *h = request.URL.host ?: @"";
-    if (![h containsString:@"api.prod.tophat"]) return NO;
-    if ([NSURLProtocol propertyForKey:@"mm_inner" inRequest:request]) return NO;
-    return YES;
-}
-
-+ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
-
-+ (BOOL)requestIsCacheEquivalent:(NSURLRequest *)a toRequest:(NSURLRequest *)b { return NO; }
-
-- (void)startLoading {
-    NSMutableURLRequest *req = [self.request mutableCopy];
-    NSData *body = req.HTTPBody;
-    if (!body && req.HTTPBodyStream) {
-        NSInputStream *st = req.HTTPBodyStream;
-        [st open];
-        NSMutableData *md = [NSMutableData data];
-        uint8_t buf[4096];
-        NSInteger n;
-        while ((n = [st read:buf maxLength:sizeof(buf)]) > 0) [md appendBytes:buf length:(NSUInteger)n];
-        [st close];
-        body = md;
-        req.HTTPBody = md;
-        req.HTTPBodyStream = nil;
-    }
-    NSString *p = req.URL.path ?: @"";
-    logLine([NSString stringWithFormat:@"PROTO start %@ %@ body=%lu",
-             req.HTTPMethod ?: @"?", shortPathOf(p), (unsigned long)body.length]);
-    if (body.length) {
-        NSString *tag = [NSString stringWithFormat:@"REQ:%@", shortPathOf(p)];
-        storeBody(tag, body);
-        logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@",
-                 tag, (unsigned long)body.length, hexStr(body, 64)]);
-    }
-    [NSURLProtocol setProperty:@YES forKey:@"mm_inner" inRequest:req];
-
-    __weak MMProto *weakSelf = self;
-    self.task = [innerSession() dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        MMProto *me = weakSelf;
-        if (!me) return;
-        NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
-        logLine([NSString stringWithFormat:@"PROTO done %@ code=%ld len=%lu err=%ld",
-                 shortPathOf(p), (long)code, (unsigned long)d.length, (long)(e ? e.code : 0)]);
-        if (code == 200 && d.length) {
-            NSString *tag = [NSString stringWithFormat:@"RESP:%@", shortPathOf(p)];
-            storeBody(tag, d);
-            logBody(tag, p, d);
-        }
-        if (e) { [me.client URLProtocol:me didFailWithError:e]; return; }
-        [me.client URLProtocol:me didReceiveResponse:r cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-        if (d.length) [me.client URLProtocol:me didLoadData:d];
-        [me.client URLProtocolDidFinishLoading:me];
-    }];
-    [self.task resume];
-}
-
-- (void)stopLoading {
-    [self.task cancel];
-    self.task = nil;
-}
-
-@end
 
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
 
@@ -626,14 +475,6 @@ static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
     return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
-    if (gInnerDepth == 0 && cfg) {
-        NSArray *pc = cfg.protocolClasses ?: @[];
-        if (![pc containsObject:MMProto.class]) {
-            NSMutableArray *a = [pc mutableCopy];
-            [a insertObject:MMProto.class atIndex:0];
-            cfg.protocolClasses = a;
-        }
-    }
     return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, del, q);
 }
 static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
@@ -665,7 +506,7 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (protocol in config, delegate untouched)");
+    logLine(@"net hooks installed (observer only)");
 }
 
 @interface MMBtn : NSObject
@@ -774,7 +615,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE10 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE11 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
