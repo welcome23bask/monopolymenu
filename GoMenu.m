@@ -16,19 +16,26 @@ static NSMutableDictionary *gWatched;
 static NSMutableSet *gSeenCa;
 static NSMutableDictionary *gFileSnap;
 static NSMutableDictionary *gKeySnap;
+static NSMutableArray *gBodies;
 static int gCaCount;
+static int gKeyCount;
 
 static void logInit(void) {
     gT0 = time(NULL);
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
-    [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
-    [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *at = [fm attributesOfItemAtPath:p error:nil];
+    unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
+    if (sz > 3000000ULL) { [fm removeItemAtPath:p error:nil]; }
+    if (![fm fileExistsAtPath:p]) [fm createFileAtPath:p contents:nil attributes:nil];
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
+    [gFH seekToEndOfFile];
     gWatched = [NSMutableDictionary new];
     gSeenCa = [NSMutableSet new];
     gFileSnap = [NSMutableDictionary new];
     gKeySnap = [NSMutableDictionary new];
+    gBodies = [NSMutableArray new];
 }
 
 static void logLine(NSString *s) {
@@ -94,6 +101,64 @@ static NSString *shortPath(NSString *full) {
     return full;
 }
 
+#pragma mark - body store
+
+static void storeBody(NSString *tag, NSData *d) {
+    if (!d.length) return;
+    @synchronized (gBodies) {
+        [gBodies addObject:@{@"tag": tag, @"d": d}];
+        while (gBodies.count > 12) [gBodies removeObjectAtIndex:0];
+    }
+}
+
+static BOOL wantsFullBody(NSString *p) {
+    return [p containsString:@"clientactionsequences"] ||
+           [p containsString:@"get-state"] ||
+           [p containsString:@"boards/datav2"] ||
+           [p containsString:@"user-state"];
+}
+
+static void logBody(NSString *tag, NSString *path, NSData *d) {
+    if (!d) return;
+    if (wantsFullBody(path)) {
+        if (d.length <= 20000)
+            logLine([NSString stringWithFormat:@"BODY %@ len=%lu hex=%@",
+                     tag, (unsigned long)d.length, hexStr(d, d.length)]);
+        else
+            logLine([NSString stringWithFormat:@"BODY %@ len=%lu head=%@ tail=%@",
+                     tag, (unsigned long)d.length, hexStr(d, 4096), hexRange(d, d.length - 512, 512)]);
+    } else {
+        logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@",
+                 tag, (unsigned long)d.length, hexStr(d, 64)]);
+    }
+}
+
+static void compareCa(NSString *n, NSData *d) {
+    NSArray *snap;
+    @synchronized (gBodies) { snap = [gBodies copy]; }
+    for (NSDictionary *b in snap) {
+        NSData *bd = b[@"d"];
+        NSString *tag = b[@"tag"];
+        if (!bd.length) continue;
+        if (bd.length == d.length) {
+            const uint8_t *x = bd.bytes, *y = d.bytes;
+            int same = 1, xorOk = 1, xorv = -1, addOk = 1, addv = -1;
+            for (NSUInteger i = 0; i < d.length; i++) {
+                if (x[i] != y[i]) same = 0;
+                int xv = x[i] ^ y[i];
+                if (i == 0) xorv = xv; else if (xv != xorv) xorOk = 0;
+                int av = (int)y[i] - (int)x[i];
+                if (i == 0) addv = av; else if (av != addv) addOk = 0;
+            }
+            logLine([NSString stringWithFormat:@"CAMATCH %@ vs %@ sameLen=%lu equal=%d xorConst=%d xorVal=%d addConst=%d addVal=%d",
+                     n, tag, (unsigned long)d.length, same, xorOk, xorv, addOk, addv]);
+        } else if (labs((long)bd.length - (long)d.length) < 500) {
+            logLine([NSString stringWithFormat:@"CALEN %@ sz=%lu vs %@ sz=%lu",
+                     n, (unsigned long)d.length, tag, (unsigned long)bd.length]);
+        }
+    }
+}
+
 #pragma mark - pref watcher (every key)
 
 static void pollDefaults(void) {
@@ -135,6 +200,7 @@ static void pollCa(void) {
                 logLine([NSString stringWithFormat:@"CAHEAD %@ %@", n, hexRange(d, 0, 160)]);
                 logLine([NSString stringWithFormat:@"CATAIL %@ %@", n,
                          hexRange(d, d.length > 80 ? d.length - 80 : 0, 80)]);
+                compareCa(n, d);
             }
         }
         for (NSString *n in gSeenCa.allObjects) {
@@ -228,12 +294,20 @@ static void pollFiles(void) {
     }
 }
 
-#pragma mark - keychain diff
+#pragma mark - keychain diff (filtered to the game)
+
+static BOOL keyInteresting(NSString *key) {
+    NSString *k = key.lowercaseString;
+    return [k containsString:@"scopely"] || [k containsString:@"monopolygo"] ||
+           [k containsString:@"withbuddies"] || [k containsString:@"tophat"] ||
+           [k containsString:@"playgami"];
+}
 
 static void pollKeychain(void) {
     @try {
         NSArray *classes = @[(id)kSecClassGenericPassword, (id)kSecClassInternetPassword, (id)kSecClassKey];
         NSMutableDictionary *now = [NSMutableDictionary new];
+        int total = 0;
         for (id cls in classes) {
             NSDictionary *q = @{(id)kSecClass: cls,
                                 (id)kSecReturnAttributes: @YES,
@@ -246,6 +320,7 @@ static void pollKeychain(void) {
             if (![items isKindOfClass:NSArray.class]) continue;
             for (NSDictionary *it in items) {
                 if (![it isKindOfClass:NSDictionary.class]) continue;
+                total++;
                 id svc = it[(id)kSecAttrService];
                 id acct = it[(id)kSecAttrAccount];
                 id agrp = it[(id)kSecAttrAccessGroup];
@@ -257,14 +332,16 @@ static void pollKeychain(void) {
                 NSString *val = [NSString stringWithFormat:@"%llu|%016llx",
                                  (unsigned long long)dat.length, h];
                 now[key] = val;
-                if (!gKeySnap[key] || ![gKeySnap[key] isEqualToString:val]) {
+                if (keyInteresting(key) &&
+                    (!gKeySnap[key] || ![gKeySnap[key] isEqualToString:val])) {
                     logLine([NSString stringWithFormat:@"KEYCHG %@ len=%lu h=%016llx data=%@",
                              key, (unsigned long)dat.length, h, hexStr(dat, 96)]);
                 }
             }
         }
-        for (NSString *k in gKeySnap.allKeys) {
-            if (!now[k]) logLine([NSString stringWithFormat:@"KEYDEL %@", k]);
+        if (total != gKeyCount) {
+            gKeyCount = total;
+            logLine([NSString stringWithFormat:@"KCCOUNT total=%d", total]);
         }
         gKeySnap = now;
     } @catch (NSException *e) {
@@ -363,37 +440,57 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network log (minimal)
+#pragma mark - network log + bodies
 
 static BOOL isInterestingHost(NSString *h) {
     return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
+}
+
+static NSString *shortPathOf(NSString *p) {
+    if (p.length > 60) return [p substringToIndex:60];
+    return p ?: @"";
 }
 
 static void logReq(NSURLRequest *req) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     if (!isInterestingHost(h)) return;
-    NSString *p = req.URL.path ?: @"";
-    if (p.length > 60) p = [p substringToIndex:60];
-    logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, p]);
+    logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, shortPathOf(req.URL.path)]);
 }
 
-static void logResp(NSURLRequest *req, NSURLResponse *resp, NSError *e) {
+static void handleResponse(NSURLRequest *req, NSData *d, NSURLResponse *r, NSError *e) {
     NSString *h = req.URL.host ?: @"";
     if (!isInterestingHost(h)) return;
-    NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-    if (code == 200) return;
+    NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
     NSString *p = req.URL.path ?: @"";
-    if (p.length > 60) p = [p substringToIndex:60];
-    logLine([NSString stringWithFormat:@"RESP %ld %@%@ err=%ld", (long)code, h, p, (long)(e ? e.code : 0)]);
+    if (code != 200) {
+        logLine([NSString stringWithFormat:@"RESP %ld %@%@ err=%ld", (long)code, h, shortPathOf(p), (long)(e ? e.code : 0)]);
+        return;
+    }
+    if (d.length) {
+        NSString *tag = [NSString stringWithFormat:@"RESP:%@", shortPathOf(p)];
+        storeBody(tag, d);
+        logBody(tag, p, d);
+    }
+}
+
+static void handleRequestBody(NSURLRequest *req, NSData *data) {
+    if (!req || !data.length) return;
+    NSString *h = req.URL.host ?: @"";
+    if (!isInterestingHost(h)) return;
+    NSString *p = req.URL.path ?: @"";
+    NSString *tag = [NSString stringWithFormat:@"REQ:%@", shortPathOf(p)];
+    storeBody(tag, data);
+    logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@", tag, (unsigned long)data.length, hexStr(data, 64)]);
 }
 
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
 
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     logReq(req);
+    handleRequestBody(req, req.HTTPBody);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        logResp(req, r, e);
+        handleResponse(req, d, r, e);
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
@@ -408,14 +505,16 @@ static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
 }
 static id h_up_ch(id self, SEL _cmd, NSURLRequest *req, NSData *data, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     logReq(req);
+    handleRequestBody(req, data);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        logResp(req, r, e);
+        handleResponse(req, d, r, e);
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))o_up_ch)(self, _cmd, req, data, wrap);
 }
 static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
     logReq(req);
+    handleRequestBody(req, data);
     return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
@@ -556,7 +655,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE3 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE5 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
