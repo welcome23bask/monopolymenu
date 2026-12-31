@@ -7,6 +7,7 @@
 #import <time.h>
 #import <string.h>
 #import <stdio.h>
+#import <unistd.h>
 
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
@@ -267,16 +268,17 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - object scan
+#pragma mark - object scan (continuous)
 
-static uintptr_t gProbed[64];
+static uintptr_t gProbed[128];
 static int gProbedN;
+static int gInstLogged;
 
 static BOOL alreadyProbed(uintptr_t a) {
     for (int i = 0; i < gProbedN; i++) if (gProbed[i] == a) return YES;
     return NO;
 }
-static void markProbed(uintptr_t a) { if (gProbedN < 64) gProbed[gProbedN++] = a; }
+static void markProbed(uintptr_t a) { if (gProbedN < 128) gProbed[gProbedN++] = a; }
 
 static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr) {
     uintptr_t p = 0;
@@ -304,6 +306,27 @@ static NSString *diceInField(uintptr_t inst, int off) {
     NSMutableString *s = [NSMutableString stringWithFormat:@"NEXT ROLL: "];
     for (int i = 0; i < len; i++) [s appendFormat:@"%d ", v[i]];
     return s;
+}
+
+static void probeInstance(uintptr_t inst) {
+    uint8_t raw[0xF0];
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), inst + 0x10, sizeof(raw), (vm_address_t)raw, &got) == KERN_SUCCESS && got == sizeof(raw)) {
+        NSMutableString *r = [NSMutableString string];
+        for (int i = 0; i < 0xF0; i += 8) {
+            uintptr_t v;
+            memcpy(&v, raw + i, 8);
+            if (v) [r appendFormat:@"%03x=%016lx ", 0x10 + i, (unsigned long)v];
+        }
+        logLine([NSString stringWithFormat:@"INST %p %@", (void *)inst, r]);
+    }
+    NSMutableString *s = [NSMutableString string];
+    for (int off = 0x10; off <= 0xF0; off += 8) {
+        uintptr_t p = 0;
+        NSString *kn = fieldKlassName(inst, off, &p);
+        if (kn) [s appendFormat:@"%03x=%p:%@ ", off, (void *)p, kn];
+    }
+    logLine([NSString stringWithFormat:@"NAMES %p %@", (void *)inst, s]);
 }
 
 static void scanForRollAction(void) {
@@ -336,6 +359,10 @@ static void scanForRollAction(void) {
                             uintptr_t inst = (uintptr_t)(a + off);
                             if (alreadyProbed(inst)) continue;
                             markProbed(inst);
+                            if (gInstLogged < 40) {
+                                gInstLogged++;
+                                probeInstance(inst);
+                            }
                             for (int f = 0x10; f <= 0xF0; f += 8) {
                                 NSString *d = diceInField(inst, f);
                                 if (d) {
@@ -354,22 +381,19 @@ static void scanForRollAction(void) {
         addr += size;
     }
     free(buf);
-    logLine([NSString stringWithFormat:@"scan done: found=%d klass hits=%d", found, checked]);
+    if (found || checked) {
+        logLine([NSString stringWithFormat:@"scan done: found=%d hits=%d", found, checked]);
+    }
     gScanning = NO;
 }
 
-static volatile int gPendingScans;
-
-static void scheduleScans(void) {
-    if (gPendingScans > 12) return;
-    for (int i = 1; i <= 4; i++) {
-        gPendingScans++;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * i * NSEC_PER_SEC)),
-                       dispatch_get_global_queue(0, 0), ^{
-            scanForRollAction();
-            gPendingScans--;
-        });
-    }
+static void startScanLoop(void) {
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        while (1) {
+            if (gRollKlass) scanForRollAction();
+            usleep(150000);
+        }
+    });
 }
 
 #pragma mark - network log + request body capture
@@ -386,6 +410,10 @@ static NSData *drainStream(NSInputStream *st) {
     }
     [st close];
     return d;
+}
+
+static BOOL isInterestingHost(NSString *h) {
+    return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
 }
 
 static BOOL isActionPath(NSString *p) {
@@ -414,6 +442,7 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
+    if (!isInterestingHost(h)) return;
     if (p.length > 80) p = [p substringToIndex:80];
     NSUInteger bl = body.length ?: req.HTTPBody.length;
     logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu%@", req.HTTPMethod ?: @"?", h, p,
@@ -425,10 +454,6 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
             } else {
                 logLine([NSString stringWithFormat:@"REQHEX %@", hexOf(body, 240)]);
             }
-        } else {
-            NSString *b = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
-            if (b.length > 1200) b = [b substringToIndex:1200];
-            logLine([NSString stringWithFormat:@"REQBODY %@", b ?: @"(binary)"]);
         }
     }
 }
@@ -436,13 +461,13 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
 static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *e) {
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
+    if (!isInterestingHost(h)) return;
     if (p.length > 80) p = [p substringToIndex:80];
     NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
     logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
              (unsigned long)d.length, (long)(e ? e.code : 0)]);
     if (p.length && isActionPath(p)) {
         logLine([NSString stringWithFormat:@"HEX %@", hexOf(d, 200)]);
-        scheduleScans();
     }
 }
 
@@ -544,11 +569,9 @@ static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOp
     return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, d, q);
 }
 static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    logLine([NSString stringWithFormat:@"REQ GET %@%@", url.host ?: @"", url.path ?: @""]);
     return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
 }
 static id h_url(id self, SEL _cmd, NSURL *url) {
-    logLine([NSString stringWithFormat:@"REQ GET %@%@", url.host ?: @"", url.path ?: @""]);
     return ((id (*)(id, SEL, NSURL *))o_url)(self, _cmd, url);
 }
 
@@ -699,4 +722,6 @@ __attribute__((constructor)) static void start(void) {
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(0, 0), ^{ startScanLoop(); });
 }
