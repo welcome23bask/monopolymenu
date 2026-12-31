@@ -39,13 +39,7 @@ static void logInit(void) {
     gFileSnap = [NSMutableDictionary new];
     gKeySnap = [NSMutableDictionary new];
     gBodies = [NSMutableArray new];
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if (![ud boolForKey:@"MMReset14"]) {
-        [ud setInteger:0 forKey:@"MMRollCount"];
-        [ud setBool:YES forKey:@"MMReset14"];
-        [ud synchronize];
-    }
-    gRollCount = (int)[ud integerForKey:@"MMRollCount"];
+    gRollCount = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"MMRollCount"];
 }
 
 static void logLine(NSString *s) {
@@ -121,6 +115,102 @@ static NSString *shortPathOf(NSString *p) {
     return p ?: @"";
 }
 
+static NSData *xorData(NSData *d, uint8_t k) {
+    NSUInteger n = d.length;
+    NSMutableData *o = [NSMutableData dataWithLength:n];
+    const uint8_t *s = d.bytes;
+    uint8_t *p = o.mutableBytes;
+    for (NSUInteger i = 0; i < n; i++) p[i] = (uint8_t)(s[i] ^ k);
+    return o;
+}
+
+#pragma mark - protobuf tree walker (recursive)
+
+static void walkProto(const uint8_t *b, NSUInteger n, int depth, NSMutableString *out, int *cnt) {
+    NSUInteger i = 0;
+    while (i < n && *cnt < 400 && out.length < 4000) {
+        uint64_t key = 0; int shift = 0;
+        while (i < n) {
+            uint8_t c = b[i++];
+            key |= (uint64_t)(c & 0x7f) << shift;
+            if (!(c & 0x80)) break;
+            shift += 7;
+            if (shift > 63) break;
+        }
+        uint32_t f = (uint32_t)(key >> 3);
+        uint32_t wt = (uint32_t)(key & 7);
+        if (f == 0) { [out appendFormat:@"BAD "]; break; }
+        if (wt == 0) {
+            uint64_t v = 0; shift = 0;
+            while (i < n) {
+                uint8_t c = b[i++];
+                v |= (uint64_t)(c & 0x7f) << shift;
+                if (!(c & 0x80)) break;
+                shift += 7;
+                if (shift > 63) break;
+            }
+            [out appendFormat:@"%u=%llu ", f, v];
+        } else if (wt == 2) {
+            uint64_t len = 0; shift = 0;
+            while (i < n) {
+                uint8_t c = b[i++];
+                len |= (uint64_t)(c & 0x7f) << shift;
+                if (!(c & 0x80)) break;
+                shift += 7;
+                if (shift > 63) break;
+            }
+            if (i + len > n) { [out appendFormat:@"TRUNC%u ", f]; break; }
+            BOOL printable = (len > 0 && len <= 64);
+            for (uint64_t k = 0; k < len && printable; k++) {
+                uint8_t c = b[i + k];
+                if (c < 0x20 || c > 0x7e) printable = NO;
+            }
+            if (printable) {
+                [out appendFormat:@"%u=\"%.*s\" ", f, (int)len, (const char *)(b + i)];
+            } else if (depth < 4 && len > 2) {
+                [out appendFormat:@"%u{ ", f];
+                walkProto(b + i, (NSUInteger)len, depth + 1, out, cnt);
+                [out appendFormat:@"} "];
+            } else {
+                [out appendFormat:@"%u#%llu ", f, len];
+            }
+            i += (NSUInteger)len;
+        } else if (wt == 5) {
+            i += 4; [out appendFormat:@"%u:32 ", f];
+        } else if (wt == 1) {
+            i += 8; [out appendFormat:@"%u:64 ", f];
+        } else {
+            break;
+        }
+        (*cnt)++;
+    }
+}
+
+static void dumpProto(NSString *tag, NSData *d) {
+    @try {
+        NSMutableString *out = [NSMutableString string];
+        int cnt = 0;
+        walkProto(d.bytes, d.length, 0, out, &cnt);
+        logLine([NSString stringWithFormat:@"PROTO %@ %@", tag, out]);
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"PROTO exc %@", e.reason]);
+    }
+}
+
+static void dumpCaProto(NSString *name, NSData *raw) {
+    @try {
+        NSData *dec = xorData(raw, 0x45);
+        const uint8_t *b = dec.bytes;
+        NSUInteger n = dec.length;
+        NSMutableString *out = [NSMutableString string];
+        int cnt = 0;
+        if (n > 8) walkProto(b + 5, n - 5, 0, out, &cnt);
+        logLine([NSString stringWithFormat:@"CAPROTO %@ %@", name, out]);
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"CAPROTO exc %@", e.reason]);
+    }
+}
+
 #pragma mark - body store
 
 static void storeBody(NSString *tag, NSData *d) {
@@ -134,45 +224,15 @@ static void storeBody(NSString *tag, NSData *d) {
 static BOOL wantsFullBody(NSString *p) {
     return [p containsString:@"clientactionsequences"] ||
            [p containsString:@"get-state"] ||
-           [p containsString:@"boards/datav2"] ||
            [p containsString:@"user-state"];
 }
 
 static void logBody(NSString *tag, NSString *path, NSData *d) {
     if (!d || !d.length) return;
     if (wantsFullBody(path)) {
-        if (d.length <= 20000)
-            logLine([NSString stringWithFormat:@"BODY %@ len=%lu hex=%@",
-                     tag, (unsigned long)d.length, hexStr(d, d.length)]);
-        else
-            logLine([NSString stringWithFormat:@"BODY %@ len=%lu head=%@ tail=%@",
-                     tag, (unsigned long)d.length, hexStr(d, 4096), hexRange(d, d.length - 512, 512)]);
-    }
-}
-
-static void compareCa(NSString *n, NSData *d) {
-    NSArray *snap;
-    @synchronized (gBodies) { snap = [gBodies copy]; }
-    for (NSDictionary *b in snap) {
-        NSData *bd = b[@"d"];
-        NSString *tag = b[@"tag"];
-        if (!bd.length) continue;
-        if (bd.length == d.length) {
-            const uint8_t *x = bd.bytes, *y = d.bytes;
-            int same = 1, xorOk = 1, xorv = -1, addOk = 1, addv = -1;
-            for (NSUInteger i = 0; i < d.length; i++) {
-                if (x[i] != y[i]) same = 0;
-                int xv = x[i] ^ y[i];
-                if (i == 0) xorv = xv; else if (xv != xorv) xorOk = 0;
-                int av = (int)y[i] - (int)x[i];
-                if (i == 0) addv = av; else if (av != addv) addOk = 0;
-            }
-            logLine([NSString stringWithFormat:@"CAMATCH %@ vs %@ sameLen=%lu equal=%d xorConst=%d xorVal=%d addConst=%d addVal=%d",
-                     n, tag, (unsigned long)d.length, same, xorOk, xorv, addOk, addv]);
-        } else if (labs((long)bd.length - (long)d.length) < 300) {
-            logLine([NSString stringWithFormat:@"CALEN %@ sz=%lu vs %@ sz=%lu",
-                     n, (unsigned long)d.length, tag, (unsigned long)bd.length]);
-        }
+        dumpProto(tag, d);
+        logLine([NSString stringWithFormat:@"BODY %@ len=%lu head=%@",
+                 tag, (unsigned long)d.length, hexStr(d, 256)]);
     }
 }
 
@@ -208,7 +268,7 @@ static void pollDefaults(void) {
     }
 }
 
-#pragma mark - .ca watcher
+#pragma mark - .ca watcher (decode XOR 0x45 + proto tree)
 
 static void pollCa(void) {
     @try {
@@ -224,13 +284,11 @@ static void pollCa(void) {
             NSString *full = [docs stringByAppendingPathComponent:n];
             NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
             unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
+<｜begin▁of▁sentence｜>称: ;
             logLine([NSString stringWithFormat:@"CANEW %@ size=%llu", n, sz]);
             NSData *d = [NSData dataWithContentsOfFile:full];
             if (d.length) {
-                logLine([NSString stringWithFormat:@"CAHEAD %@ %@", n, hexRange(d, 0, 1024)]);
-                logLine([NSString stringWithFormat:@"CATAIL %@ %@", n,
-                         hexRange(d, d.length > 256 ? d.length - 256 : 0, 256)]);
-                compareCa(n, d);
+                dumpCaProto(n, d);
             }
         }
         for (NSString *n in gSeenCa.allObjects) {
@@ -562,7 +620,7 @@ static void handleResponseBody(NSURLRequest *req, NSData *d, NSURLResponse *r, N
     @synchronized (self.bufs) {
         NSMutableData *b = self.bufs[k];
         if (!b) { b = [NSMutableData data]; self.bufs[k] = b; }
-        if (b.length < 2000000) [b appendData:data];
+        if (b.length < 400000) [b appendData:data];
     }
     if ([self.target respondsToSelector:_cmd]) {
         ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))objc_msgSend)
@@ -613,7 +671,11 @@ static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
 
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     logReq(req, @"ch");
-    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, ch);
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        handleResponseBody(req, d, r, e);
+        if (ch) ch(d, r, e);
+    };
+    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
 }
 static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
     logReq(req, @"del");
@@ -625,7 +687,11 @@ static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
 }
 static id h_up_ch(id self, SEL _cmd, NSURLRequest *req, NSData *data, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     logReq(req, @"upch");
-    return ((id (*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))o_up_ch)(self, _cmd, req, data, ch);
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        handleResponseBody(req, d, r, e);
+        if (ch) ch(d, r, e);
+    };
+    return ((id (*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))o_up_ch)(self, _cmd, req, data, wrap);
 }
 static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
     logReq(req, @"up");
@@ -670,7 +736,7 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (per-task buffers)");
+    logLine(@"net hooks installed (XOR 0x45 decode + proto trees)");
 }
 
 @interface MMBtn : NSObject
@@ -797,7 +863,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE14 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE16 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
