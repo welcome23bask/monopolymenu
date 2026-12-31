@@ -15,22 +15,14 @@ jobs:
           cd work
           unzip -q ../*.ipa
           cd ..
-      - name: disasm
+      - name: const
         run: |
-          python3 -m pip install --quiet --break-system-packages capstone || python3 -m pip install --quiet --user capstone
           python3 - <<'EOF'
           import glob, struct
-          import capstone
           path = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")[0]
           data = open(path, "rb").read()
-          md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
-          rvas = [("PseudoCtor", 0x26795bc), ("SetSeedTail", 0x26797e0), ("SetSeedEnd", 0x2679810)]
-          for name, rva in rvas:
-              print("=" * 25, name, hex(rva))
-              code = data[rva : rva + 400]
-              for ins in md.disasm(code, rva):
-                  print("%x  %s %s" % (ins.address, ins.mnemonic, ins.op_str))
-                  if ins.mnemonic in ("ret", "retab"):
-                      break
+          for off in (0x6451620, 0x6451618, 0x6451628):
+              b = data[off:off+8]
+              print(hex(off), b.hex(), [hex(x) for x in struct.unpack("<II", b)])
           print("DONE")
           EOF
