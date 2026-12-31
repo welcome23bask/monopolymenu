@@ -268,7 +268,7 @@ static void pollDefaults(void) {
     }
 }
 
-#pragma mark - .ca watcher (decode XOR 0x45 + proto tree)
+#pragma mark - .ca watcher (XOR 0x45 decode + proto tree)
 
 static void pollCa(void) {
     @try {
@@ -284,7 +284,6 @@ static void pollCa(void) {
             NSString *full = [docs stringByAppendingPathComponent:n];
             NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
             unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
-<｜begin▁of▁sentence｜>称: ;
             logLine([NSString stringWithFormat:@"CANEW %@ size=%llu", n, sz]);
             NSData *d = [NSData dataWithContentsOfFile:full];
             if (d.length) {
