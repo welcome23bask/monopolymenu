@@ -137,50 +137,155 @@ static NSString *stringsOf(NSData *d, NSUInteger maxLen) {
     return s;
 }
 
-#pragma mark - .ca file scan (targeted)
+#pragma mark - .ca file scan (v3: structure dump)
+
+static NSString *caHex(const uint8_t *p, NSUInteger n) {
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
+    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x", p[i]];
+    return s;
+}
+
+static uint64_t caVarint(const uint8_t *p, NSUInteger len, NSUInteger *pos) {
+    uint64_t v = 0; int shift = 0;
+    while (*pos < len && shift <= 63) {
+        uint8_t b = p[*pos];
+        (*pos)++;
+        v |= ((uint64_t)(b & 0x7f)) << shift;
+        if ((b & 0x80) == 0) break;
+        shift += 7;
+    }
+    return v;
+}
+
+static BOOL caPrintable(const uint8_t *p, NSUInteger n) {
+    if (n < 2) return NO;
+    for (NSUInteger i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (!((c >= 0x20 && c <= 0x7e) || c == 0x0a || c == 0x0d || c == 0x09)) return NO;
+    }
+    return YES;
+}
+
+static void caWalk(const uint8_t *p, NSUInteger len, int depth, NSString *path,
+                   NSMutableArray *out, NSUInteger *budget) {
+    NSUInteger pos = 0;
+    while (pos < len && *budget > 0) {
+        NSUInteger start = pos;
+        uint64_t key = caVarint(p, len, &pos);
+        if (key == 0 || pos > len) {
+            [out addObject:[NSString stringWithFormat:@"%@ BADKEY at %lu", path, (unsigned long)start]];
+            break;
+        }
+        uint32_t field = (uint32_t)(key >> 3);
+        uint32_t wt = (uint32_t)(key & 7);
+        if (field == 0 || field > 200000) {
+            [out addObject:[NSString stringWithFormat:@"%@ BADFIELD %u at %lu", path, field, (unsigned long)start]];
+            break;
+        }
+        if (wt == 0) {
+            uint64_t v = caVarint(p, len, &pos);
+            [out addObject:[NSString stringWithFormat:@"%@ f%u varint=%llu", path, field, v]];
+        } else if (wt == 1) {
+            if (pos + 8 > len) { [out addObject:[NSString stringWithFormat:@"%@ f%u fixed64 TRUNC", path, field]]; break; }
+            uint64_t v = 0; memcpy(&v, p + pos, 8);
+            [out addObject:[NSString stringWithFormat:@"%@ f%u fixed64=%llu", path, field, v]];
+            pos += 8;
+        } else if (wt == 2) {
+            uint64_t L = caVarint(p, len, &pos);
+            if (L > (uint64_t)(len - pos)) {
+                [out addObject:[NSString stringWithFormat:@"%@ f%u len=%llu OVERRUN", path, field, L]];
+                break;
+            }
+            NSUInteger n = (NSUInteger)L;
+            if (n >= 2 && caPrintable(p + pos, n)) {
+                NSString *t = [[NSString alloc] initWithBytes:p + pos length:n encoding:NSUTF8StringEncoding];
+                [out addObject:[NSString stringWithFormat:@"%@ f%u str(%lu)=\"%@\"", path, field, (unsigned long)n, t ?: @"?"]];
+            } else if (depth < 5 && n >= 2) {
+                [out addObject:[NSString stringWithFormat:@"%@ f%u msg(%lu)", path, field, (unsigned long)n]];
+                caWalk(p + pos, n, depth + 1, [NSString stringWithFormat:@"%@.f%u", path, field], out, budget);
+            } else {
+                [out addObject:[NSString stringWithFormat:@"%@ f%u bin(%lu)=%@", path, field, (unsigned long)n, caHex(p + pos, MIN(n, (NSUInteger)48))]];
+            }
+            pos += n;
+        } else if (wt == 5) {
+            if (pos + 4 > len) { [out addObject:[NSString stringWithFormat:@"%@ f%u fixed32 TRUNC", path, field]]; break; }
+            uint32_t v = 0; memcpy(&v, p + pos, 4);
+            [out addObject:[NSString stringWithFormat:@"%@ f%u fixed32=%u", path, field, v]];
+            pos += 4;
+        } else {
+            [out addObject:[NSString stringWithFormat:@"%@ f%u wt%u UNSUPPORTED at %lu", path, field, wt, (unsigned long)start]];
+            break;
+        }
+        (*budget)--;
+    }
+    if (pos < len) {
+        [out addObject:[NSString stringWithFormat:@"%@ STOP pos=%lu/%lu", path, (unsigned long)pos, (unsigned long)len]];
+    }
+}
 
 static void scanCaFiles(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSDirectoryEnumerator *en = [fm enumeratorAtPath:docs];
-    NSString *rel;
     NSMutableArray *cas = [NSMutableArray array];
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:docs];
+    NSString *rel = nil;
     while ((rel = [en nextObject])) {
-        if ([rel hasSuffix:@".ca"]) {
-            NSString *full = [docs stringByAppendingPathComponent:rel];
-            NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
-            NSDate *mt = at[NSFileModificationDate];
-            unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
-            [cas addObject:@{@"path": full, @"name": rel, @"size": @(sz), @"mtime": @(mt ? [mt timeIntervalSince1970] : 0)}];
-        }
+        if (![rel.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
+        NSString *full = [docs stringByAppendingPathComponent:rel];
+        NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
+        unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
+        NSDate *mt = at[NSFileModificationDate];
+        [cas addObject:@{@"path": full,
+                         @"name": rel.lastPathComponent,
+                         @"size": @(sz),
+                         @"mtime": @(mt ? (long long)[mt timeIntervalSince1970] : 0)}];
     }
     [cas sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"mtime"] compare:b[@"mtime"]];
     }];
     logLine([NSString stringWithFormat:@"CA count=%lu", (unsigned long)cas.count]);
-    // log the newest 5 by name/size/mtime
-    for (NSInteger i = (NSInteger)cas.count - 1; i >= 0 && i >= (NSInteger)cas.count - 5; i--) {
+    if (cas.count > 0 && cas.count <= 120) {
+        for (NSDictionary *e in cas) {
+            logLine([NSString stringWithFormat:@"CALIST %@ size=%llu mtime=%lld",
+                     e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
+        }
+    }
+    for (NSInteger i = (NSInteger)cas.count - 1, k = 0; i >= 0 && k < 5; i--, k++) {
         NSDictionary *e = cas[i];
         logLine([NSString stringWithFormat:@"CANEW %@ size=%llu mtime=%lld",
                  e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
     }
-    NSData *needle = [@"RollClientActionV2" dataUsingEncoding:NSUTF8StringEncoding];
-    int hits = 0;
-    for (NSDictionary *e in cas) {
+    for (NSInteger i = (NSInteger)cas.count - 1, k = 0; i >= 0 && k < 2; i--, k++) {
+        NSDictionary *e = cas[i];
         NSData *d = [NSData dataWithContentsOfFile:e[@"path"]];
-        if (!d.length) continue;
-        NSRange r = [d rangeOfData:needle options:0 range:NSMakeRange(0, d.length)];
-        if (r.location != NSNotFound) {
-            hits++;
-            logLine([NSString stringWithFormat:@"CAROLL %@ size=%lu off=%lu", e[@"name"], (unsigned long)d.length, (unsigned long)r.location]);
-            NSUInteger from = r.location > 128 ? r.location - 128 : 0;
-            NSUInteger to = MIN(d.length, r.location + r.length + 512);
-            NSData *ctx = [d subdataWithRange:NSMakeRange(from, to - from)];
-            logLine([NSString stringWithFormat:@"CAROLLHEX %@", hexOf(ctx, 800)]);
+        if (!d.length) { logLine([NSString stringWithFormat:@"CADUMP %@ EMPTY", e[@"name"]]); continue; }
+        const uint8_t *p = d.bytes;
+        NSUInteger n = d.length;
+        logLine([NSString stringWithFormat:@"CAHEAD %@ len=%lu %@",
+                 e[@"name"], (unsigned long)n, caHex(p, MIN(n, (NSUInteger)96))]);
+        logLine([NSString stringWithFormat:@"CATAIL %@ %@",
+                 e[@"name"], caHex(p + (n > 48 ? n - 48 : 0), MIN(n, (NSUInteger)48))]);
+        NSMutableArray *out = [NSMutableArray array];
+        NSUInteger budget = 140;
+        caWalk(p, n, 0, @"r", out, &budget);
+        for (NSString *ln in out) logLine([NSString stringWithFormat:@"CAPB %@ %@", e[@"name"], ln]);
+        logLine([NSString stringWithFormat:@"CAPBEND %@ lines=%lu", e[@"name"], (unsigned long)out.count]);
+        NSMutableString *runs = [NSMutableString string];
+        NSUInteger j = 0, nr = 0;
+        while (j < n && nr < 20) {
+            if (p[j] >= 0x20 && p[j] <= 0x7e) {
+                NSUInteger s2 = j;
+                while (j < n && p[j] >= 0x20 && p[j] <= 0x7e) j++;
+                if (j - s2 >= 6) {
+                    NSString *t = [[NSString alloc] initWithBytes:p + s2 length:(j - s2) encoding:NSUTF8StringEncoding];
+                    if (t) { [runs appendFormat:@"[%lu+%lu]%@ | ", (unsigned long)s2, (unsigned long)(j - s2), t]; nr++; }
+                }
+            } else j++;
         }
+        logLine([NSString stringWithFormat:@"CASTR %@ %@", e[@"name"], runs]);
     }
-    logLine([NSString stringWithFormat:@"CA rollhits=%d", hits]);
-    updateStat([NSString stringWithFormat:@"ca: %lu roll:%d", (unsigned long)cas.count, hits], UIColor.whiteColor);
+    logLine(@"CA dump done");
+    updateStat([NSString stringWithFormat:@"ca: %lu", (unsigned long)cas.count], UIColor.whiteColor);
 }
 
 #pragma mark - integrity hooks
