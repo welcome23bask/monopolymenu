@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <time.h>
@@ -17,6 +18,7 @@ static NSMutableSet *gSeenCa;
 static NSMutableDictionary *gFileSnap;
 static NSMutableDictionary *gKeySnap;
 static NSMutableArray *gBodies;
+static NSMutableSet *gTaskDelegates;
 static int gCaCount;
 static int gKeyCount;
 
@@ -27,7 +29,7 @@ static void logInit(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSDictionary *at = [fm attributesOfItemAtPath:p error:nil];
     unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
-    if (sz > 3000000ULL) { [fm removeItemAtPath:p error:nil]; }
+    if (sz > 4000000ULL) { [fm removeItemAtPath:p error:nil]; }
     if (![fm fileExistsAtPath:p]) [fm createFileAtPath:p contents:nil attributes:nil];
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
     [gFH seekToEndOfFile];
@@ -36,6 +38,7 @@ static void logInit(void) {
     gFileSnap = [NSMutableDictionary new];
     gKeySnap = [NSMutableDictionary new];
     gBodies = [NSMutableArray new];
+    gTaskDelegates = [NSMutableSet new];
 }
 
 static void logLine(NSString *s) {
@@ -99,6 +102,11 @@ static NSString *shortPath(NSString *full) {
     NSString *cont = [docs stringByDeletingLastPathComponent];
     if ([full hasPrefix:cont]) return [full substringFromIndex:cont.length];
     return full;
+}
+
+static NSString *shortPathOf(NSString *p) {
+    if (p.length > 60) return [p substringToIndex:60];
+    return p ?: @"";
 }
 
 #pragma mark - body store
@@ -178,7 +186,7 @@ static void pollDefaults(void) {
     }
 }
 
-#pragma mark - .ca watcher (new + deleted + raw bytes)
+#pragma mark - .ca watcher
 
 static void pollCa(void) {
     @try {
@@ -215,17 +223,35 @@ static void pollCa(void) {
     }
 }
 
-#pragma mark - container file diff
+#pragma mark - container file diff (game files only)
+
+static BOOL noisePath(NSString *p) {
+    NSString *l = p.lowercaseString;
+    if ([l containsString:@"bugsnag"]) return YES;
+    if ([l containsString:@"adjust"]) return YES;
+    if ([l containsString:@"google"]) return YES;
+    if ([l containsString:@"helpshift"]) return YES;
+    if ([l containsString:@"facebook"]) return YES;
+    if ([l containsString:@"httpstorages"]) return YES;
+    if ([l containsString:@"webkit"]) return YES;
+    if ([l containsString:@"cookies"]) return YES;
+    if ([l containsString:@"unityads"]) return YES;
+    if ([l containsString:@"firebase"]) return YES;
+    if ([l containsString:@"/apm"]) return YES;
+    if ([l containsString:@"appmetrica"]) return YES;
+    return NO;
+}
 
 static void walkFiles(NSString *dir, NSMutableArray *out, int depth) {
-    if (depth > 4 || out.count > 600) return;
+    if (depth > 4 || out.count > 400) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray *items = [fm contentsOfDirectoryAtPath:dir error:nil];
     for (NSString *n in items) {
-        if (out.count > 600) return;
+        if (out.count > 400) return;
         NSString *full = [dir stringByAppendingPathComponent:n];
         BOOL isDir = NO;
         if (![fm fileExistsAtPath:full isDirectory:&isDir]) continue;
+        if (noisePath(full)) continue;
         if (isDir) {
             if ([n isEqualToString:@"Caches"] || [n isEqualToString:@"Snapshots"]) continue;
             walkFiles(full, out, depth + 1);
@@ -440,31 +466,28 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network log + bodies
+#pragma mark - network
 
 static BOOL isInterestingHost(NSString *h) {
     return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
 }
 
-static NSString *shortPathOf(NSString *p) {
-    if (p.length > 60) return [p substringToIndex:60];
-    return p ?: @"";
-}
-
-static void logReq(NSURLRequest *req) {
+static void logReq(NSURLRequest *req, NSString *via) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     if (!isInterestingHost(h)) return;
-    logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, shortPathOf(req.URL.path)]);
+    logLine([NSString stringWithFormat:@"REQ[%@] %@ %@%@",
+             via, req.HTTPMethod ?: @"?", h, shortPathOf(req.URL.path)]);
 }
 
-static void handleResponse(NSURLRequest *req, NSData *d, NSURLResponse *r, NSError *e) {
+static void handleResponseBody(NSURLRequest *req, NSData *d, NSURLResponse *r, NSError *e) {
     NSString *h = req.URL.host ?: @"";
     if (!isInterestingHost(h)) return;
     NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
     NSString *p = req.URL.path ?: @"";
     if (code != 200) {
-        logLine([NSString stringWithFormat:@"RESP %ld %@%@ err=%ld", (long)code, h, shortPathOf(p), (long)(e ? e.code : 0)]);
+        logLine([NSString stringWithFormat:@"RESP %ld %@ err=%ld",
+                 (long)code, shortPathOf(p), (long)(e ? e.code : 0)]);
         return;
     }
     if (d.length) {
@@ -481,50 +504,141 @@ static void handleRequestBody(NSURLRequest *req, NSData *data) {
     NSString *p = req.URL.path ?: @"";
     NSString *tag = [NSString stringWithFormat:@"REQ:%@", shortPathOf(p)];
     storeBody(tag, data);
-    logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@", tag, (unsigned long)data.length, hexStr(data, 64)]);
+    logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@",
+             tag, (unsigned long)data.length, hexStr(data, 64)]);
 }
 
-static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
+#pragma mark - delegate proxy (captures bodies on the delegate path)
+
+@interface MMDelegate : NSProxy
+@property (nonatomic, weak) id target;
+@property (nonatomic, strong) NSMutableData *buf;
+@end
+
+@implementation MMDelegate
+
+- (instancetype)initWithTarget:(id)t {
+    self.target = t;
+    self.buf = [NSMutableData data];
+    return self;
+}
+
+- (BOOL)respondsToSelector:(SEL)sel {
+    if (sel == @selector(URLSession:dataTask:didReceiveData:)) return YES;
+    if (sel == @selector(URLSession:task:didCompleteWithError:)) return YES;
+    if (sel == @selector(URLSession:dataTask:didReceiveResponse:completionHandler:)) return YES;
+    return [self.target respondsToSelector:sel];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+    if ([self.target respondsToSelector:sel])
+        return [self.target methodSignatureForSelector:sel];
+    return [NSObject instanceMethodSignatureForSelector:@selector(description)];
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv {
+    if ([self.target respondsToSelector:inv.selector])
+        [inv invokeWithTarget:self.target];
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
+    [self.buf appendData:data];
+    if ([self.target respondsToSelector:_cmd]) {
+        ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))objc_msgSend)
+            (self.target, _cmd, session, task, data);
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    if ([self.target respondsToSelector:_cmd]) {
+        ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSURLResponse *,
+                   void (^)(NSURLSessionResponseDisposition)))objc_msgSend)
+            (self.target, _cmd, session, task, response, completionHandler);
+    } else {
+        completionHandler(NSURLSessionResponseAllow);
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    NSURLRequest *req = task.originalRequest;
+    NSURLResponse *r = task.response;
+    NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+    NSString *p = req.URL.path ?: @"";
+    if (code == 200 && self.buf.length) {
+        NSString *tag = [NSString stringWithFormat:@"RESP:%@", shortPathOf(p)];
+        storeBody(tag, self.buf);
+        logBody(tag, p, self.buf);
+    } else if (code != 200) {
+        logLine([NSString stringWithFormat:@"RESP %ld %@ err=%ld",
+                 (long)code, shortPathOf(p), (long)(error ? error.code : 0)]);
+    }
+    if ([self.target respondsToSelector:_cmd]) {
+        ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *))objc_msgSend)
+            (self.target, _cmd, session, task, error);
+    }
+    @synchronized (gTaskDelegates) { [gTaskDelegates removeObject:self]; }
+}
+
+@end
+
+static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up, o_shared;
 
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    logReq(req);
+    logReq(req, @"ch");
     handleRequestBody(req, req.HTTPBody);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        handleResponse(req, d, r, e);
+        handleResponseBody(req, d, r, e);
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
 }
 static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
-    logReq(req);
-    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
+    logReq(req, @"del");
+    handleRequestBody(req, req.HTTPBody);
+    MMDelegate *p = [[MMDelegate alloc] initWithTarget:del];
+    @synchronized (gTaskDelegates) { [gTaskDelegates addObject:p]; }
+    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, p);
 }
 static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
-    logReq(req);
+    logReq(req, @"plain");
+    handleRequestBody(req, req.HTTPBody);
     return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
 }
 static id h_up_ch(id self, SEL _cmd, NSURLRequest *req, NSData *data, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    logReq(req);
+    logReq(req, @"upch");
     handleRequestBody(req, data);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        handleResponse(req, d, r, e);
+        handleResponseBody(req, d, r, e);
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))o_up_ch)(self, _cmd, req, data, wrap);
 }
 static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
-    logReq(req);
+    logReq(req, @"up");
     handleRequestBody(req, data);
     return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
-    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, del, q);
+    MMDelegate *p = [[MMDelegate alloc] initWithTarget:del];
+    NSURLSession *s = ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, p, q);
+    if (s) objc_setAssociatedObject(s, "mm_session_delegate", p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return s;
 }
 static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
 }
 static id h_url(id self, SEL _cmd, NSURL *url) {
     return ((id (*)(id, SEL, NSURL *))o_url)(self, _cmd, url);
+}
+static NSURLSession *h_shared(id self, SEL _cmd) {
+    static NSURLSession *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
+    });
+    return s;
 }
 
 static void swizzle(Class c, SEL sel, IMP repl, IMP *store) {
@@ -549,7 +663,8 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed");
+    swizzleClass(NSURLSession.class, @selector(sharedSession), (IMP)h_shared, &o_shared);
+    logLine(@"net hooks installed (ch/del/plain/up + delegate proxy)");
 }
 
 @interface MMBtn : NSObject
@@ -558,8 +673,11 @@ static void installNetHooks(void) {
 @end
 @implementation MMBtn
 - (void)copyTapped:(id)s {
-    UIPasteboard.generalPasteboard.string = gLog ?: @"";
-    updateLabel(@"COPIED");
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
+    NSString *all = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    UIPasteboard.generalPasteboard.string = all ?: (gLog ?: @"");
+    updateLabel([NSString stringWithFormat:@"COPIED %lu", (unsigned long)all.length]);
 }
 - (void)markTapped:(id)s {
     logLine(@"USERMARK tapped");
@@ -655,7 +773,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE5 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE7 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
