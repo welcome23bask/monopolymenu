@@ -5,57 +5,45 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            6.0.x
-            8.0.x
-      - name: get ipa
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download clean -p '*.ipa' -D .
-      - name: unpack
+      - name: disasm
         run: |
-          mkdir work
-          cd work
-          unzip -q ../*.ipa
-          cd ..
-      - name: get dumper
-        run: |
-          git clone --depth 1 https://github.com/Doppelglower/Il2CppDumper
-          cd Il2CppDumper
-          dotnet build -c Release
-      - name: dump
-        run: |
-          APP=$(ls -d "$PWD"/work/Payload/*.app)
-          BIN="$APP/Frameworks/UnityFramework.framework/UnityFramework"
-          META=$(find "$APP" -name global-metadata.dat | head -1)
-          DLL=$(find Il2CppDumper -name Il2CppDumper.dll -path '*bin/Release*' | head -1)
-          OUTDIR="$(dirname "$DLL")"
-          dotnet "$DLL" "$BIN" "$META" "$OUTDIR" > log.txt 2>&1 || true
-          echo "$OUTDIR" > outdir.txt
-          tail -5 log.txt
-      - name: grep
-        run: |
-          OUTDIR=$(cat outdir.txt)
-          python3 - "$OUTDIR/dump.cs" <<'EOF'
-          import re, sys
-          lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          keys = ["pseudorandom", "randomstate", "dicerolllogic", "diceroll", "irandom"]
-          hits = []
-          for i, l in enumerate(lines):
-              m = re.search(r'\b(?:class|struct|interface|enum)\s+(\w+)', l)
-              if m:
-                  n = m.group(1).lower()
-                  if any(k in n for k in keys):
-                      hits.append((i, m.group(1)))
-          print("MATCHES", len(hits))
-          for i, n in hits:
-              print(i, n)
-          print("#### BODIES ####")
-          for i, n in hits:
-              print("=" * 30, i, n)
-              for k in range(i, min(len(lines), i + 150)):
-                  print(lines[k][:190])
+          python3 - <<'EOF'
+          import glob, struct, subprocess, sys
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "capstone"])
+          import capstone
+          binp = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")
+          if not binp:
+              import os
+              for root, dirs, files in os.walk("work"):
+                  for f in files:
+                      if f == "UnityFramework":
+                          binp.append(os.path.join(root, f))
+          path = binp[0]
+          print("BIN", path)
+          data = open(path, "rb").read()
+          magic = struct.unpack(">I", data[:4])[0]
+          base = 0
+          if magic == 0xcafebabe:
+              n = struct.unpack(">I", data[4:8])[0]
+              offs = []
+              for k in range(n):
+                  o = struct.unpack(">I", data[8 + k*20 + 8 : 8 + k*20 + 12])[0]
+                  offs.append(o)
+              base = offs[0]
+              print("FAT slices", n, "base", hex(base))
+          elif magic == 0xfeedfacf or magic == 0xcffaedfe:
+              print("THIN")
+          rvas = [("Cmwc", 0x2679110), ("SetSeed", 0x2679678),
+                  ("NextMax", 0x267928C), ("NextMinMax", 0x2679380),
+                  ("CappedCtor", 0x267A544), ("DecorCtor", 0x267B414),
+                  ("DecorNextMinMax", 0x267B79C), ("CheckCap", 0x267A900)]
+          md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+          for name, rva in rvas:
+              print("=" * 25, name, hex(rva))
+              code = data[base + rva : base + rva + 400]
+              for ins in md.disasm(code, rva):
+                  print("%x  %s %s" % (ins.address, ins.mnemonic, ins.op_str))
+                  if ins.mnemonic in ("ret", "retab"):
+                      break
           print("DONE")
           EOF
