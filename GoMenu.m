@@ -86,59 +86,7 @@ static NSString *klassNameOf(uintptr_t klassp) {
     return safeCStr(namep, 48);
 }
 
-#pragma mark - gzip
-
-typedef struct {
-    const unsigned char *next_in;
-    unsigned int avail_in;
-    unsigned long total_in;
-    unsigned char *next_out;
-    unsigned int avail_out;
-    unsigned long total_out;
-    const char *msg;
-    void *state;
-    void *zalloc;
-    void *zfree;
-    void *opaque;
-    int data_type;
-    unsigned long adler;
-    unsigned long reserved;
-} zstream_t;
-
-static NSData *gunzipData(NSData *in) {
-    if (in.length < 4) return nil;
-    const uint8_t *b = in.bytes;
-    if (!(b[0] == 0x1f && b[1] == 0x8b)) return nil;
-    static void *h;
-    static int (*init2)(zstream_t *, int, const char *, int);
-    static int (*inf)(zstream_t *, int);
-    static int (*zend)(zstream_t *);
-    if (!h) {
-        h = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY);
-        if (!h) return nil;
-        init2 = dlsym(h, "inflateInit2_");
-        inf = dlsym(h, "inflate");
-        zend = dlsym(h, "inflateEnd");
-        if (!init2 || !inf || !zend) return nil;
-    }
-    zstream_t z;
-    memset(&z, 0, sizeof(z));
-    size_t cap = 1 << 20;
-    unsigned char *out = malloc(cap);
-    if (!out) return nil;
-    z.next_in = b;
-    z.avail_in = (unsigned)in.length;
-    z.next_out = out;
-    z.avail_out = (unsigned)cap;
-    if (init2(&z, 15 + 32, "1.2.11", (int)sizeof(zstream_t)) != 0) { free(out); return nil; }
-    int r = inf(&z, 4);
-    size_t produced = cap - z.avail_out;
-    zend(&z);
-    if (r != 1) { free(out); return nil; }
-    NSData *d = [NSData dataWithBytes:out length:produced];
-    free(out);
-    return d;
-}
+#pragma mark - hex helpers
 
 static NSString *hexOf(NSData *d, NSUInteger maxLen) {
     if (!d.length) return @"";
@@ -232,11 +180,10 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - object probe / scan
+#pragma mark - object scan (kept, no probe spam)
 
 static uintptr_t gProbed[64];
 static int gProbedN;
-static int gRawN;
 
 static BOOL alreadyProbed(uintptr_t a) {
     for (int i = 0; i < gProbedN; i++) if (gProbed[i] == a) return YES;
@@ -244,7 +191,7 @@ static BOOL alreadyProbed(uintptr_t a) {
 }
 static void markProbed(uintptr_t a) { if (gProbedN < 64) gProbed[gProbedN++] = a; }
 
-static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr, uintptr_t *outObj) {
+static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr) {
     uintptr_t p = 0;
     vm_size_t g = 0;
     if (vm_read_overwrite(mach_task_self(), inst + off, 8, (vm_address_t)&p, &g) != KERN_SUCCESS || g < 8) return nil;
@@ -252,15 +199,13 @@ static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr, uint
     uintptr_t kp = 0;
     if (vm_read_overwrite(mach_task_self(), p, 8, (vm_address_t)&kp, &g) != KERN_SUCCESS || g < 8) return nil;
     NSString *kn = klassNameOf(kp);
-    if (!kn) return nil;
-    if (outPtr) *outPtr = p;
-    if (outObj) *outObj = kp;
+    if (kn && outPtr) *outPtr = p;
     return kn;
 }
 
 static NSString *diceInField(uintptr_t inst, int off) {
     uintptr_t p = 0;
-    NSString *kn = fieldKlassName(inst, off, &p, NULL);
+    NSString *kn = fieldKlassName(inst, off, &p);
     if (![kn containsString:@"Int32"]) return nil;
     vm_size_t g = 0;
     int32_t len = 0;
@@ -272,43 +217,6 @@ static NSString *diceInField(uintptr_t inst, int off) {
     NSMutableString *s = [NSMutableString stringWithFormat:@"NEXT ROLL: "];
     for (int i = 0; i < len; i++) [s appendFormat:@"%d ", v[i]];
     return s;
-}
-
-static void probeInstance(uintptr_t inst) {
-    if (gRawN < 10) {
-        gRawN++;
-        uint8_t raw[0xE8];
-        vm_size_t got = 0;
-        if (vm_read_overwrite(mach_task_self(), inst + 0x10, sizeof(raw), (vm_address_t)raw, &got) == KERN_SUCCESS && got == sizeof(raw)) {
-            NSMutableString *r = [NSMutableString string];
-            for (int i = 0; i < 0xE8; i += 8) {
-                uintptr_t v;
-                memcpy(&v, raw + i, 8);
-                if (v) [r appendFormat:@"%03x=%016lx ", 0x10 + i, (unsigned long)v];
-            }
-            logLine([NSString stringWithFormat:@"raw inst=%p %@", (void *)inst, r]);
-        }
-    }
-    NSMutableString *s = [NSMutableString string];
-    for (int off = 0x10; off <= 0xF0; off += 8) {
-        uintptr_t p = 0;
-        NSString *kn = fieldKlassName(inst, off, &p, NULL);
-        if (!kn) continue;
-        [s appendFormat:@"%03x=%p:%@ ", off, (void *)p, kn];
-        if ([kn containsString:@"Int32"]) {
-            vm_size_t g = 0;
-            int32_t len = 0;
-            if (vm_read_overwrite(mach_task_self(), p + 0x18, 4, (vm_address_t)&len, &g) == KERN_SUCCESS && len > 0 && len <= 16) {
-                int32_t v[16] = {0};
-                if (vm_read_overwrite(mach_task_self(), p + 0x20, 4 * len, (vm_address_t)v, &g) == KERN_SUCCESS) {
-                    [s appendFormat:@"len=%d[", len];
-                    for (int i = 0; i < len; i++) [s appendFormat:@"%d ", v[i]];
-                    [s appendString:@"] "];
-                }
-            }
-        }
-    }
-    logLine([NSString stringWithFormat:@"probe inst=%p %@", (void *)inst, s]);
 }
 
 static void scanForRollAction(void) {
@@ -339,10 +247,8 @@ static void scanForRollAction(void) {
                         if (*(uintptr_t *)(buf + off) == (uintptr_t)klass) {
                             checked++;
                             uintptr_t inst = (uintptr_t)(a + off);
-                            if (!alreadyProbed(inst)) {
-                                markProbed(inst);
-                                probeInstance(inst);
-                            }
+                            if (alreadyProbed(inst)) continue;
+                            markProbed(inst);
                             for (int f = 0x10; f <= 0xF0; f += 8) {
                                 NSString *d = diceInField(inst, f);
                                 if (d) {
@@ -369,7 +275,7 @@ static volatile int gPendingScans;
 
 static void scheduleScans(void) {
     if (gPendingScans > 12) return;
-    for (int i = 1; i <= 8; i++) {
+    for (int i = 1; i <= 4; i++) {
         gPendingScans++;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * i * NSEC_PER_SEC)),
                        dispatch_get_global_queue(0, 0), ^{
@@ -379,25 +285,43 @@ static void scheduleScans(void) {
     }
 }
 
-#pragma mark - network log
+#pragma mark - network log + request body capture
 
-static NSString *bodyText(NSData *d, NSUInteger maxLen) {
-    if (!d.length) return @"";
-    NSString *b = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-    if (!b) return @"(binary)";
-    if (b.length > maxLen) b = [[b substringToIndex:maxLen] stringByAppendingString:@"…"];
-    return b;
+static NSData *drainStream(NSInputStream *st) {
+    if (!st) return nil;
+    if (st.streamStatus == NSStreamStatusNotOpen) [st open];
+    NSMutableData *d = [NSMutableData new];
+    uint8_t buf[8192];
+    for (int i = 0; i < 4096; i++) {
+        NSInteger n = [st read:buf maxLength:sizeof(buf)];
+        if (n <= 0) break;
+        [d appendBytes:buf length:(NSUInteger)n];
+    }
+    [st close];
+    return d;
 }
 
-static void logReq(NSURLRequest *req, NSData *body) {
+static BOOL isActionPath(NSString *p) {
+    return [p containsString:@"clientactionsequences"] || [p containsString:@"roll"] || [p containsString:@"dice"];
+}
+
+static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
     if (p.length > 80) p = [p substringToIndex:80];
-    logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu", req.HTTPMethod ?: @"?", h, p, (unsigned long)(body.length ?: req.HTTPBody.length)]);
-    if (body.length || req.HTTPBody.length) {
-        NSData *b = body.length ? body : req.HTTPBody;
-        logLine([NSString stringWithFormat:@"REQBODY %@", bodyText(b, 1200)]);
+    NSUInteger bl = body.length ?: req.HTTPBody.length;
+    logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu%@", req.HTTPMethod ?: @"?", h, p,
+             (unsigned long)bl, fromStream ? @" (stream)" : @""]);
+    if (body.length) {
+        if (isActionPath(p)) {
+            logLine([NSString stringWithFormat:@"REQHEX %@", hexOf(body, 600)]);
+            logLine([NSString stringWithFormat:@"REQASC %@", ascOf(body, 600)]);
+        } else {
+            NSString *b = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+            if (b.length > 1200) b = [b substringToIndex:1200];
+            logLine([NSString stringWithFormat:@"REQBODY %@", b ?: @"(binary)"]);
+        }
     }
 }
 
@@ -408,17 +332,9 @@ static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *
     NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
     logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
              (unsigned long)d.length, (long)(e ? e.code : 0)]);
-    if (p.length && ([p containsString:@"clientactionsequences"] || [p containsString:@"roll"] || [p containsString:@"dice"])) {
-        NSHTTPURLResponse *hr = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
-        logLine([NSString stringWithFormat:@"RHEAD ct=%@ ce=%@", hr.allHeaderFields[@"Content-Type"] ?: @"-", hr.allHeaderFields[@"Content-Encoding"] ?: @"-"]);
+    if (p.length && isActionPath(p)) {
         logLine([NSString stringWithFormat:@"HEX %@", hexOf(d, 400)]);
         logLine([NSString stringWithFormat:@"ASC %@", ascOf(d, 400)]);
-        NSData *gz = gunzipData(d);
-        if (gz.length) {
-            logLine([NSString stringWithFormat:@"GUNZIP len=%lu", (unsigned long)gz.length]);
-            logLine([NSString stringWithFormat:@"GHEX %@", hexOf(gz, 600)]);
-            logLine([NSString stringWithFormat:@"GASC %@", ascOf(gz, 600)]);
-        }
         scheduleScans();
     }
 }
@@ -462,21 +378,47 @@ static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *
 
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url;
 
+static NSURLRequest *captureReq(NSURLRequest *req, NSData **outBody, BOOL *outStream) {
+    NSData *body = req.HTTPBody;
+    BOOL st = NO;
+    if (!body && req.HTTPBodyStream) {
+        NSData *d = drainStream(req.HTTPBodyStream);
+        if (d.length) {
+            body = d;
+            st = YES;
+            NSMutableURLRequest *m = [req mutableCopy];
+            m.HTTPBody = d;
+            *outBody = body;
+            *outStream = st;
+            return m;
+        }
+    }
+    *outBody = body;
+    *outStream = st;
+    return req;
+}
+
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    logReq(req, req.HTTPBody);
+    NSData *body = nil; BOOL st = NO;
+    NSURLRequest *r2 = captureReq(req, &body, &st);
+    logReq(req, body, st);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        logResp(req, r, d, e);
+        logResp(r2, r, d, e);
         if (ch) ch(d, r, e);
     };
-    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
+    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, r2, wrap);
 }
 static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
-    logReq(req, req.HTTPBody);
-    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
+    NSData *body = nil; BOOL st = NO;
+    NSURLRequest *r2 = captureReq(req, &body, &st);
+    logReq(req, body, st);
+    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, r2, del);
 }
 static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
-    logReq(req, req.HTTPBody);
-    return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
+    NSData *body = nil; BOOL st = NO;
+    NSURLRequest *r2 = captureReq(req, &body, &st);
+    logReq(req, body, st);
+    return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, r2);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
     id d = del ? [MMDlg wrap:del] : del;
