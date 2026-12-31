@@ -19,40 +19,15 @@ jobs:
         run: |
           python3 -m pip install --quiet --break-system-packages capstone || python3 -m pip install --quiet --user capstone
           python3 - <<'EOF'
-          import glob, os, struct, sys
+          import glob, struct
           import capstone
-          cands = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")
-          if not cands:
-              for root, dirs, files in os.walk("work"):
-                  for f in files:
-                      if f == "UnityFramework":
-                          cands.append(os.path.join(root, f))
-          if not cands:
-              print("NO BINARY FOUND")
-              for root, dirs, files in os.walk("work"):
-                  print(root, files[:5])
-              sys.exit(1)
-          path = cands[0]
-          print("BIN", path)
+          path = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")[0]
           data = open(path, "rb").read()
-          print("SIZE", len(data))
-          magic = struct.unpack(">I", data[:4])[0]
-          base = 0
-          if magic == 0xcafebabe:
-              n = struct.unpack(">I", data[4:8])[0]
-              offs = [struct.unpack(">I", data[8 + k*20 + 8 : 8 + k*20 + 12])[0] for k in range(n)]
-              base = offs[0]
-              print("FAT slices", n, "offsets", [hex(o) for o in offs])
-          else:
-              print("THIN magic", hex(magic))
-          rvas = [("Cmwc", 0x2679110), ("SetSeed", 0x2679678),
-                  ("NextMax", 0x267928C), ("NextMinMax", 0x2679380),
-                  ("CappedCtor", 0x267A544), ("DecorCtor", 0x267B414),
-                  ("DecorNextMinMax", 0x267B79C), ("CheckCap", 0x267A900)]
           md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+          rvas = [("PseudoCtor", 0x26795bc), ("SetSeedTail", 0x26797e0), ("SetSeedEnd", 0x2679810)]
           for name, rva in rvas:
               print("=" * 25, name, hex(rva))
-              code = data[base + rva : base + rva + 400]
+              code = data[rva : rva + 400]
               for ins in md.disasm(code, rva):
                   print("%x  %s %s" % (ins.address, ins.mnemonic, ins.op_str))
                   if ins.mnemonic in ("ret", "retab"):
