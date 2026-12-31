@@ -13,7 +13,7 @@ static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
     NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    if (old.length > 12000) old = [old substringFromIndex:old.length - 12000];
+    if (old.length > 14000) old = [old substringFromIndex:old.length - 14000];
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -129,32 +129,6 @@ static void hookDeviceCheck(void) {
                 }));
             }
             logLine(@"DCAppAttestService hooked");
-        } else {
-            logLine(@"DCAppAttestService missing");
-        }
-
-        Class dcd = NSClassFromString(@"DCDevice");
-        if (dcd) {
-            Method ds = class_getClassMethod(dcd, NSSelectorFromString(@"isSupported"));
-            if (ds) {
-                method_setImplementation(ds, imp_implementationWithBlock(^BOOL(id me) {
-                    logLine(@"DCDevice isSupported -> YES");
-                    return YES;
-                }));
-            }
-            Method dt = class_getInstanceMethod(dcd, NSSelectorFromString(@"generateTokenWithCompletionHandler:"));
-            if (dt) {
-                method_setImplementation(dt, imp_implementationWithBlock(^(id me, id handler) {
-                    logLine(@"DCDevice generateToken");
-                    if (handler) {
-                        void (^cb)(NSData *, NSError *) = handler;
-                        cb([@"FAKEDEVICETOKEN" dataUsingEncoding:NSUTF8StringEncoding], nil);
-                    }
-                }));
-            }
-            logLine(@"DCDevice hooked");
-        } else {
-            logLine(@"DCDevice missing");
         }
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"DC exc %@", e.reason]);
@@ -172,6 +146,125 @@ static void setTrustPrefs(void) {
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"prefs exc %@", e.reason]);
     }
+}
+
+#pragma mark - network log
+
+static NSString *bodySnip(NSData *d) {
+    if (!d || d.length == 0) return @"";
+    NSUInteger n = d.length > 400 ? 400 : d.length;
+    NSData *sub = [d subdataWithRange:NSMakeRange(0, n)];
+    NSString *s = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
+    if (!s) {
+        NSMutableString *hex = [NSMutableString string];
+        const uint8_t *b = sub.bytes;
+        for (NSUInteger i = 0; i < sub.length && i < 120; i++) [hex appendFormat:@"%02x", b[i]];
+        return [NSString stringWithFormat:@"hex:%@", hex];
+    }
+    return s;
+}
+
+static void logReq(NSURLRequest *req) {
+    if (!req) return;
+    NSString *h = req.URL.host ?: @"";
+    NSString *p = req.URL.path ?: @"";
+    if (p.length > 80) p = [p substringToIndex:80];
+    logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, p]);
+    if (req.HTTPBody.length > 0)
+        logLine([NSString stringWithFormat:@"  BODY %@", bodySnip(req.HTTPBody)]);
+}
+
+@interface MMDlg : NSProxy
+{
+    id _t;
+}
++ (instancetype)wrap:(id)t;
+@end
+@implementation MMDlg
++ (instancetype)wrap:(id)t {
+    MMDlg *w = [MMDlg alloc];
+    w->_t = t;
+    return w;
+}
+- (BOOL)respondsToSelector:(SEL)s { return [_t respondsToSelector:s]; }
+- (BOOL)conformsToProtocol:(Protocol *)p { return [_t conformsToProtocol:p]; }
+- (BOOL)isKindOfClass:(Class)c { return [_t isKindOfClass:c]; }
+- (BOOL)isMemberOfClass:(Class)c { return [_t isMemberOfClass:c]; }
+- (id)methodSignatureForSelector:(SEL)s { return [_t methodSignatureForSelector:s]; }
+- (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
+
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d {
+    NSString *h = t.originalRequest.URL.host ?: @"";
+    if ([h containsString:@"ea.com"] || [h containsString:@"scopely"] || [h containsString:@"withbuddies"] || [h containsString:@"glulive"])
+        logLine([NSString stringWithFormat:@"RESP %@%@ :: %@", h, t.originalRequest.URL.path ?: @"", bodySnip(d)]);
+    if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
+}
+
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
+    NSHTTPURLResponse *r = (NSHTTPURLResponse *)t.response;
+    logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)r.statusCode,
+             t.originalRequest.URL.host ?: @"", t.originalRequest.URL.path ?: @"",
+             e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
+    if ([_t respondsToSelector:_cmd]) [_t URLSession:s task:t didCompleteWithError:e];
+}
+@end
+
+static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url;
+
+static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
+    logReq(req);
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
+        logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)hr.statusCode,
+                 req.URL.host ?: @"", req.URL.path ?: @"",
+                 e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
+        if (d.length > 0) logLine([NSString stringWithFormat:@"  RBODY %@", bodySnip(d)]);
+        if (ch) ch(d, r, e);
+    };
+    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
+}
+static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
+    logReq(req);
+    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
+}
+static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
+    logReq(req);
+    return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
+}
+static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
+    id d = del ? [MMDlg wrap:del] : del;
+    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, d, q);
+}
+static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
+    logLine([NSString stringWithFormat:@"REQ GET %@%@", url.host ?: @"", url.path ?: @""]);
+    return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
+}
+static id h_url(id self, SEL _cmd, NSURL *url) {
+    logLine([NSString stringWithFormat:@"REQ GET %@%@", url.host ?: @"", url.path ?: @""]);
+    return ((id (*)(id, SEL, NSURL *))o_url)(self, _cmd, url);
+}
+
+static void swizzle(Class c, SEL sel, IMP repl, IMP *store) {
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return;
+    *store = method_getImplementation(m);
+    method_setImplementation(m, repl);
+}
+static void swizzleClass(Class c, SEL sel, IMP repl, IMP *store) {
+    Method m = class_getClassMethod(c, sel);
+    if (!m) return;
+    *store = method_getImplementation(m);
+    method_setImplementation(m, repl);
+}
+
+static void installNetHooks(void) {
+    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:completionHandler:), (IMP)h_ch, &o_ch);
+    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:delegate:), (IMP)h_del, &o_del);
+    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:), (IMP)h_plain, &o_plain);
+    swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
+    swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
+    swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
+    logLine(@"net hooks installed");
 }
 
 static void setup(void) {
@@ -279,6 +372,7 @@ static void buildOverlay(void) {
 __attribute__((constructor)) static void start(void) {
     hookCloudKit();
     hookDeviceCheck();
+    installNetHooks();
     setTrustPrefs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -287,8 +381,6 @@ __attribute__((constructor)) static void start(void) {
             if (gSetupDone) [tt invalidate];
         }];
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ setTrustPrefs(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
 }
