@@ -153,7 +153,6 @@ static void dumpBodyToFile(NSData *body, NSString *tag) {
     logLine([NSString stringWithFormat:@"DUMP %@ ok=%d err=%ld", path, ok, (long)(err ? err.code : 0)]);
 }
 
-// Print the action names found in a clientactionsequences body.
 static void logActionNames(NSData *body) {
     const uint8_t *b = body.bytes;
     NSUInteger n = body.length;
@@ -384,10 +383,10 @@ static void handleActionBody(NSData *body) {
         NSUInteger to = MIN(body.length, r.location + r.length + 400);
         NSData *ctx = [body subdataWithRange:NSMakeRange(from, to - from)];
         logLine([NSString stringWithFormat:@"ROLLHEX %@", hexOf(ctx, 700)]);
-        dumpBodyToFile(body, @"roll");
     } else {
         logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
     }
+    dumpBodyToFile(body, @"req");
 }
 
 static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
