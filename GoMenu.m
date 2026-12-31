@@ -113,7 +113,7 @@ static NSString *hexOf(NSData *d, NSUInteger maxLen) {
     return s;
 }
 
-#pragma mark - inline full body dump into the single log
+#pragma mark - inline body dump (only for the roll body)
 
 static int gDumpN;
 
@@ -392,10 +392,10 @@ static void handleActionBody(NSData *body) {
         NSUInteger to = MIN(body.length, r.location + r.length + 400);
         NSData *ctx = [body subdataWithRange:NSMakeRange(from, to - from)];
         logLine([NSString stringWithFormat:@"ROLLHEX %@", hexOf(ctx, 700)]);
+        dumpBodyInline(body, @"roll");
     } else {
-        logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
+        logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]));
     }
-    dumpBodyInline(body, @"req");
 }
 
 static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
