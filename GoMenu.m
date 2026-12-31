@@ -111,24 +111,16 @@ static void hookDeviceCheck(void) {
             Method mg = class_getInstanceMethod(dc, NSSelectorFromString(@"generateKeyWithCompletionHandler:"));
             if (mg) {
                 method_setImplementation(mg, imp_implementationWithBlock(^(id me, id handler) {
-                    logLine(@"DCAppAttest generateKey");
-                    if (handler) {
-                        void (^cb)(NSString *, NSError *) = handler;
-                        cb(@"fake-attest-key-id", nil);
-                    }
+                    logLine(@"DCAppAttest generateKey (no callback)");
                 }));
             }
             Method ma = class_getInstanceMethod(dc, NSSelectorFromString(@"attestKey:clientDataHash:completionHandler:"));
             if (ma) {
                 method_setImplementation(ma, imp_implementationWithBlock(^(id me, NSString *keyId, NSData *hash, id handler) {
-                    logLine([NSString stringWithFormat:@"DCAppAttest attestKey %@ hashlen=%lu", keyId ?: @"-", (unsigned long)hash.length]);
-                    if (handler) {
-                        void (^cb)(NSData *, NSError *) = handler;
-                        cb([@"FAKEATTESTATIONDATA" dataUsingEncoding:NSUTF8StringEncoding], nil);
-                    }
+                    logLine([NSString stringWithFormat:@"DCAppAttest attestKey STALLED %@", keyId ?: @"-"]);
                 }));
             }
-            logLine(@"DCAppAttestService hooked");
+            logLine(@"DCAppAttestService hooked (stall)");
         }
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"DC exc %@", e.reason]);
@@ -152,13 +144,13 @@ static void setTrustPrefs(void) {
 
 static NSString *bodySnip(NSData *d) {
     if (!d || d.length == 0) return @"";
-    NSUInteger n = d.length > 400 ? 400 : d.length;
+    NSUInteger n = d.length > 300 ? 300 : d.length;
     NSData *sub = [d subdataWithRange:NSMakeRange(0, n)];
     NSString *s = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
     if (!s) {
         NSMutableString *hex = [NSMutableString string];
         const uint8_t *b = sub.bytes;
-        for (NSUInteger i = 0; i < sub.length && i < 120; i++) [hex appendFormat:@"%02x", b[i]];
+        for (NSUInteger i = 0; i < sub.length && i < 90; i++) [hex appendFormat:@"%02x", b[i]];
         return [NSString stringWithFormat:@"hex:%@", hex];
     }
     return s;
@@ -170,8 +162,6 @@ static void logReq(NSURLRequest *req) {
     NSString *p = req.URL.path ?: @"";
     if (p.length > 80) p = [p substringToIndex:80];
     logLine([NSString stringWithFormat:@"REQ %@ %@%@", req.HTTPMethod ?: @"?", h, p]);
-    if (req.HTTPBody.length > 0)
-        logLine([NSString stringWithFormat:@"  BODY %@", bodySnip(req.HTTPBody)]);
 }
 
 @interface MMDlg : NSProxy
@@ -194,17 +184,19 @@ static void logReq(NSURLRequest *req) {
 - (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
 
 - (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d {
-    NSString *h = t.originalRequest.URL.host ?: @"";
-    if ([h containsString:@"ea.com"] || [h containsString:@"scopely"] || [h containsString:@"withbuddies"] || [h containsString:@"glulive"])
-        logLine([NSString stringWithFormat:@"RESP %@%@ :: %@", h, t.originalRequest.URL.path ?: @"", bodySnip(d)]);
+    NSString *p = t.originalRequest.URL.path ?: @"";
+    if ([p containsString:@"/int/"])
+        logLine([NSString stringWithFormat:@"INTBODY %@ :: %@", p, bodySnip(d)]);
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
 }
 
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
     NSHTTPURLResponse *r = (NSHTTPURLResponse *)t.response;
-    logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)r.statusCode,
-             t.originalRequest.URL.host ?: @"", t.originalRequest.URL.path ?: @"",
-             e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
+    NSString *p = t.originalRequest.URL.path ?: @"";
+    if ([p containsString:@"/int/"] || r.statusCode == 403)
+        logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)r.statusCode,
+                 t.originalRequest.URL.host ?: @"", p,
+                 e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s task:t didCompleteWithError:e];
 }
 @end
@@ -215,10 +207,13 @@ static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLR
     logReq(req);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
-        logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)hr.statusCode,
-                 req.URL.host ?: @"", req.URL.path ?: @"",
-                 e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
-        if (d.length > 0) logLine([NSString stringWithFormat:@"  RBODY %@", bodySnip(d)]);
+        NSString *p = req.URL.path ?: @"";
+        if ([p containsString:@"/int/"] || hr.statusCode == 403) {
+            logLine([NSString stringWithFormat:@"DONE %ld %@%@%@", (long)hr.statusCode,
+                     req.URL.host ?: @"", p,
+                     e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
+            if (d.length > 0) logLine([NSString stringWithFormat:@"  RBODY %@", bodySnip(d)]);
+        }
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
