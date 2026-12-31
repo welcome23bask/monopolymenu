@@ -20,6 +20,7 @@ static NSMutableDictionary *gKeySnap;
 static NSMutableArray *gBodies;
 static int gCaCount;
 static int gKeyCount;
+static int gInnerDepth;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -464,7 +465,7 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network
+#pragma mark - network (observer swizzles only)
 
 static BOOL isInterestingHost(NSString *h) {
     return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
@@ -472,6 +473,7 @@ static BOOL isInterestingHost(NSString *h) {
 
 static void logReq(NSURLRequest *req, NSString *via) {
     if (!req) return;
+    if ([NSURLProtocol propertyForKey:@"mm_inner" inRequest:req]) return;
     NSString *h = req.URL.host ?: @"";
     if (!isInterestingHost(h)) return;
     logLine([NSString stringWithFormat:@"REQ[%@] %@ %@%@",
@@ -506,81 +508,86 @@ static void handleRequestBody(NSURLRequest *req, NSData *data) {
              tag, (unsigned long)data.length, hexStr(data, 64)]);
 }
 
-#pragma mark - session delegate wrapper (plain NSObject, forwards everything)
+#pragma mark - NSURLProtocol (leaves the game's delegate untouched)
 
-@interface MMDel : NSObject
-@property (nonatomic, weak) id target;
-@property (nonatomic, strong) NSMutableData *buf;
+static NSURLSession *gInner;
+
+static NSURLSession *innerSession(void) {
+    if (gInner) return gInner;
+    NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    c.protocolClasses = @[];
+    gInnerDepth++;
+    gInner = [NSURLSession sessionWithConfiguration:c];
+    gInnerDepth--;
+    return gInner;
+}
+
+@interface MMProto : NSURLProtocol
+@property (nonatomic, strong) NSURLSessionDataTask *task;
 @end
 
-@implementation MMDel
+@implementation MMProto
 
-- (instancetype)initWithTarget:(id)t {
-    self = [super init];
-    if (self) {
-        _target = t;
-        _buf = [NSMutableData data];
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    NSString *h = request.URL.host ?: @"";
+    if (![h containsString:@"api.prod.tophat"]) return NO;
+    if ([NSURLProtocol propertyForKey:@"mm_inner" inRequest:request]) return NO;
+    return YES;
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
+
++ (BOOL)requestIsCacheEquivalent:(NSURLRequest *)a toRequest:(NSURLRequest *)b { return NO; }
+
+- (void)startLoading {
+    NSMutableURLRequest *req = [self.request mutableCopy];
+    NSData *body = req.HTTPBody;
+    if (!body && req.HTTPBodyStream) {
+        NSInputStream *st = req.HTTPBodyStream;
+        [st open];
+        NSMutableData *md = [NSMutableData data];
+        uint8_t buf[4096];
+        NSInteger n;
+        while ((n = [st read:buf maxLength:sizeof(buf)]) > 0) [md appendBytes:buf length:(NSUInteger)n];
+        [st close];
+        body = md;
+        req.HTTPBody = md;
+        req.HTTPBodyStream = nil;
     }
-    return self;
-}
-
-- (BOOL)respondsToSelector:(SEL)sel {
-    if ([super respondsToSelector:sel]) return YES;
-    return [self.target respondsToSelector:sel];
-}
-
-- (BOOL)conformsToProtocol:(Protocol *)p {
-    if ([super conformsToProtocol:p]) return YES;
-    return [self.target conformsToProtocol:p];
-}
-
-- (BOOL)isKindOfClass:(Class)c {
-    if ([super isKindOfClass:c]) return YES;
-    return [self.target isKindOfClass:c];
-}
-
-- (id)forwardingTargetForSelector:(SEL)sel {
-    if ([self.target respondsToSelector:sel]) return self.target;
-    return nil;
-}
-
-- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
-    [self.buf appendData:data];
-    if ([self.target respondsToSelector:_cmd]) {
-        ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))objc_msgSend)
-            (self.target, _cmd, session, task, data);
-    }
-}
-
-- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
-    didReceiveResponse:(NSURLResponse *)response
-     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
-    if ([self.target respondsToSelector:_cmd]) {
-        ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSURLResponse *,
-                   void (^)(NSURLSessionResponseDisposition)))objc_msgSend)
-            (self.target, _cmd, session, task, response, completionHandler);
-    } else {
-        completionHandler(NSURLSessionResponseAllow);
-    }
-}
-
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    NSURLRequest *req = task.originalRequest;
-    NSURLResponse *r = task.response;
-    NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
     NSString *p = req.URL.path ?: @"";
-    if (code == 200 && self.buf.length) {
-        NSString *tag = [NSString stringWithFormat:@"RESP:%@", shortPathOf(p)];
-        storeBody(tag, self.buf);
-        logBody(tag, p, self.buf);
-    } else if (code != 200) {
-        logLine([NSString stringWithFormat:@"RESP %ld %@ err=%ld",
-                 (long)code, shortPathOf(p), (long)(error ? error.code : 0)]);
+    logLine([NSString stringWithFormat:@"PROTO start %@ %@ body=%lu",
+             req.HTTPMethod ?: @"?", shortPathOf(p), (unsigned long)body.length]);
+    if (body.length) {
+        NSString *tag = [NSString stringWithFormat:@"REQ:%@", shortPathOf(p)];
+        storeBody(tag, body);
+        logLine([NSString stringWithFormat:@"BODYS %@ len=%lu head=%@",
+                 tag, (unsigned long)body.length, hexStr(body, 64)]);
     }
-    if ([self.target respondsToSelector:_cmd]) {
-        ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *))objc_msgSend)
-            (self.target, _cmd, session, task, error);
-    }
+    [NSURLProtocol setProperty:@YES forKey:@"mm_inner" inRequest:req];
+
+    __weak MMProto *weakSelf = self;
+    self.task = [innerSession() dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        MMProto *me = weakSelf;
+        if (!me) return;
+        NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+        logLine([NSString stringWithFormat:@"PROTO done %@ code=%ld len=%lu err=%ld",
+                 shortPathOf(p), (long)code, (unsigned long)d.length, (long)(e ? e.code : 0)]);
+        if (code == 200 && d.length) {
+            NSString *tag = [NSString stringWithFormat:@"RESP:%@", shortPathOf(p)];
+            storeBody(tag, d);
+            logBody(tag, p, d);
+        }
+        if (e) { [me.client URLProtocol:me didFailWithError:e]; return; }
+        [me.client URLProtocol:me didReceiveResponse:r cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        if (d.length) [me.client URLProtocol:me didLoadData:d];
+        [me.client URLProtocolDidFinishLoading:me];
+    }];
+    [self.task resume];
+}
+
+- (void)stopLoading {
+    [self.task cancel];
+    self.task = nil;
 }
 
 @end
@@ -619,15 +626,15 @@ static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
     return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
-    if (del == nil) {
-        logLine(@"SESS delegate=nil");
-        return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, nil, q);
+    if (gInnerDepth == 0 && cfg) {
+        NSArray *pc = cfg.protocolClasses ?: @[];
+        if (![pc containsObject:MMProto.class]) {
+            NSMutableArray *a = [pc mutableCopy];
+            [a insertObject:MMProto.class atIndex:0];
+            cfg.protocolClasses = a;
+        }
     }
-    logLine([NSString stringWithFormat:@"SESS delegate=%@", NSStringFromClass([del class])]);
-    MMDel *p = [[MMDel alloc] initWithTarget:del];
-    NSURLSession *s = ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, p, q);
-    if (s) objc_setAssociatedObject(s, "mm_session_del", p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return s;
+    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, del, q);
 }
 static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
@@ -658,7 +665,7 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (session delegate wrapper)");
+    logLine(@"net hooks installed (protocol in config, delegate untouched)");
 }
 
 @interface MMBtn : NSObject
@@ -767,7 +774,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE9 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE10 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
