@@ -93,16 +93,6 @@ static NSString *hexStr(NSData *d, NSUInteger max) {
     return s;
 }
 
-static NSString *hexRange(NSData *d, NSUInteger off, NSUInteger len) {
-    if (off >= d.length) return @"";
-    NSUInteger avail = d.length - off;
-    NSUInteger n = len < avail ? len : avail;
-    const uint8_t *b = (const uint8_t *)d.bytes + off;
-    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
-    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
-    return s;
-}
-
 static NSString *shortPath(NSString *full) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *cont = [docs stringByDeletingLastPathComponent];
@@ -124,11 +114,11 @@ static NSData *xorData(NSData *d, uint8_t k) {
     return o;
 }
 
-#pragma mark - protobuf tree walker (recursive)
+#pragma mark - protobuf tree walker
 
 static void walkProto(const uint8_t *b, NSUInteger n, int depth, NSMutableString *out, int *cnt) {
     NSUInteger i = 0;
-    while (i < n && *cnt < 400 && out.length < 4000) {
+    while (i < n && *cnt < 1500 && out.length < 12000) {
         uint64_t key = 0; int shift = 0;
         while (i < n) {
             uint8_t c = b[i++];
@@ -167,7 +157,9 @@ static void walkProto(const uint8_t *b, NSUInteger n, int depth, NSMutableString
             }
             if (printable) {
                 [out appendFormat:@"%u=\"%.*s\" ", f, (int)len, (const char *)(b + i)];
-            } else if (depth < 4 && len > 2) {
+            } else if (depth == 0 && (f == 102 || f == 104 || f == 105)) {
+                [out appendFormat:@"%u#%llu ", f, len];
+            } else if (depth < 5 && len > 2) {
                 [out appendFormat:@"%u{ ", f];
                 walkProto(b + i, (NSUInteger)len, depth + 1, out, cnt);
                 [out appendFormat:@"} "];
@@ -735,7 +727,7 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (XOR 0x45 decode + proto trees)");
+    logLine(@"net hooks installed (tail dump)");
 }
 
 @interface MMBtn : NSObject
@@ -862,7 +854,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE16 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE17 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
