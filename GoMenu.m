@@ -13,6 +13,7 @@
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
+static NSMutableDictionary *gPrevCa;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -21,6 +22,7 @@ static void logInit(void) {
     [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
     [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
+    gPrevCa = [NSMutableDictionary new];
 }
 
 static void logLine(NSString *s) {
@@ -52,7 +54,6 @@ static UILabel *gStat;
 static UIWindow *gWin;
 static BOOL gSetupDone;
 static void *gRollKlass;
-static void *gSubKlass;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
@@ -86,19 +87,7 @@ static void *findClass(const char *name) {
     return NULL;
 }
 
-#pragma mark - safe memory helpers
-
-static BOOL rd64(uintptr_t a, uint64_t *out) {
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), a, 8, (vm_address_t)out, &got) != KERN_SUCCESS || got < 8) return NO;
-    return YES;
-}
-
-static BOOL rd32(uintptr_t a, uint32_t *out) {
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), a, 4, (vm_address_t)out, &got) != KERN_SUCCESS || got < 4) return NO;
-    return YES;
-}
+#pragma mark - helpers
 
 static NSString *safeCStr(uintptr_t addr, size_t maxLen) {
     if (addr < 0x1000) return nil;
@@ -131,246 +120,26 @@ static NSString *hexBytes(const void *buf, size_t n) {
     return s;
 }
 
-#pragma mark - roll object scan
-
-static uintptr_t gRegions[512];
-static uintptr_t gRegionSizes[512];
-static int gRegionCount;
-
-static void buildRegionCache(void) {
-    gRegionCount = 0;
-    vm_address_t addr = 0x1000;
-    for (int i = 0; i < 20000 && gRegionCount < 512; i++) {
-        vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t objname = MACH_PORT_NULL;
-        vm_address_t region = addr;
-        kern_return_t kr = vm_region_64(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-                                        (vm_region_info_t)&info, &count, &objname);
-        if (kr != KERN_SUCCESS || size == 0) break;
-        addr = region + size;
-        if (!(info.protection & VM_PROT_READ) || !(info.protection & VM_PROT_WRITE)) continue;
-        if (size < 65536) continue;
-        gRegions[gRegionCount] = (uintptr_t)region;
-        gRegionSizes[gRegionCount] = (uintptr_t)size;
-        gRegionCount++;
-    }
-}
-
-static NSString *intArrayDesc(uintptr_t arr) {
-    if (arr < 0x1000) return @"(null)";
-    uint64_t len = 0;
-    if (!rd64(arr + 0x18, &len)) return @"(bad)";
-    if (len > 64) return [NSString stringWithFormat:@"len=%llu(big)", len];
-    NSMutableString *s = [NSMutableString stringWithFormat:@"len=%llu[", len];
-    for (uint64_t i = 0; i < len && i < 32; i++) {
-        uint32_t v = 0;
-        if (!rd32(arr + 0x20 + (uintptr_t)(i * 4), &v)) { [s appendString:@"?"]; break; }
-        [s appendFormat:@"%u,", v];
-    }
-    [s appendString:@"]"];
-    return s;
-}
-
-static void scanForRollObjects(NSString *tag) {
-    if (!gRollKlass) return;
-    uintptr_t targets[2];
-    int nt = 0;
-    targets[nt++] = (uintptr_t)gRollKlass;
-    if (gSubKlass) targets[nt++] = (uintptr_t)gSubKlass;
-
-    if (gRegionCount == 0) buildRegionCache();
-
-    const vm_size_t CHUNK = 2 * 1024 * 1024;
-    uint8_t *buf = (uint8_t *)malloc(CHUNK);
-    if (!buf) return;
-
-    int hits = 0, logged = 0;
-    unsigned long long scanned = 0;
-    for (int r = 0; r < gRegionCount; r++) {
-        uintptr_t region = gRegions[r];
-        uintptr_t size = gRegionSizes[r];
-        for (uintptr_t off = 0; off < size; off += CHUNK) {
-            vm_size_t want = (size - off) < CHUNK ? (vm_size_t)(size - off) : CHUNK;
-            vm_size_t got = 0;
-            if (vm_read_overwrite(mach_task_self(), region + off, want, (vm_address_t)buf, &got) != KERN_SUCCESS) break;
-            scanned += got;
-            for (vm_size_t i = 0; i + 8 <= got; i += 8) {
-                uint64_t v = 0;
-                memcpy(&v, buf + i, 8);
-                if (v != targets[0] && !(nt > 1 && v == targets[1])) continue;
-                hits++;
-                if (logged >= 10) continue;
-                uintptr_t obj = (uintptr_t)(region + off + i);
-                uint64_t arrp = 0, arrp2 = 0, m64 = 0;
-                uint32_t m32 = 0;
-                rd32(obj + 0x78, &m32);
-                rd64(obj + 0x78, &m64);
-                rd64(obj + 0x80, &arrp);
-                rd64(obj + 0x10, &arrp2);
-                NSString *cls = klassNameOf((uintptr_t)v) ?: @"?";
-                uint8_t win[64];
-                vm_size_t wgot = 0;
-                vm_read_overwrite(mach_task_self(), obj + 0x60, sizeof(win), (vm_address_t)win, &wgot);
-                logged++;
-                logLine([NSString stringWithFormat:@"ROLLOBJ %@ cls=%@ obj=0x%lx m78=%u m64=%llu arr80=%p %@ arr10=%p %@ win=%@",
-                         tag, cls, (unsigned long)obj, m32, m64,
-                         (void *)arrp, intArrayDesc((uintptr_t)arrp),
-                         (void *)arrp2, intArrayDesc((uintptr_t)arrp2),
-                         wgot ? hexBytes(win, wgot) : @"-"]);
-            }
-        }
-        if (scanned > (1ULL << 31)) break;
-    }
-    free(buf);
-    logLine([NSString stringWithFormat:@"ROLLSCAN %@ hits=%d regions=%d scanned=%lluMB",
-             tag, hits, gRegionCount, scanned / (1024 * 1024)]);
-}
-
-static void burstScan(NSString *tag) {
-    for (int i = 0; i < 10; i++) {
-        scanForRollObjects([NSString stringWithFormat:@"%@%d", tag, i]);
-        usleep(150000);
-    }
-}
-
-#pragma mark - .ca decode brute force
-
-static uint64_t caVarint(const uint8_t *p, NSUInteger len, NSUInteger *pos) {
-    uint64_t v = 0; int shift = 0;
-    while (*pos < len && shift <= 63) {
-        uint8_t b = p[*pos];
-        (*pos)++;
-        v |= ((uint64_t)(b & 0x7f)) << shift;
-        if ((b & 0x80) == 0) break;
-        shift += 7;
-    }
-    return v;
-}
-
-static int pbFields(const uint8_t *p, NSUInteger n) {
-    NSUInteger pos = 0;
-    int fields = 0;
-    while (pos < n) {
-        uint64_t key = caVarint(p, n, &pos);
-        if (pos > n) return -1;
-        uint32_t f = (uint32_t)(key >> 3);
-        uint32_t w = (uint32_t)(key & 7);
-        if (f == 0 || f > 2000000) return -1;
-        if (w == 0) {
-            NSUInteger b = pos;
-            caVarint(p, n, &pos);
-            if (pos <= b) return -1;
-        } else if (w == 1) {
-            if (pos + 8 > n) return fields;
-            pos += 8;
-        } else if (w == 2) {
-            uint64_t L = caVarint(p, n, &pos);
-            if (L > (uint64_t)(n - pos)) return fields;
-            pos += (NSUInteger)L;
-        } else if (w == 5) {
-            if (pos + 4 > n) return fields;
-            pos += 4;
-        } else return -1;
-        fields++;
-    }
-    return fields;
-}
-
-static int caRunCount(const uint8_t *p, NSUInteger n) {
-    int runs = 0;
-    NSUInteger i = 0;
-    while (i < n) {
-        if (p[i] >= 0x20 && p[i] <= 0x7e) {
-            NSUInteger s = i;
-            while (i < n && p[i] >= 0x20 && p[i] <= 0x7e) i++;
-            if (i - s >= 6) runs++;
-        } else i++;
-    }
-    return runs;
-}
-
-static BOOL caCandidate(const uint8_t *p, NSUInteger n, int *outFields) {
-    int f = pbFields(p, n);
-    if (f < 16) return NO;
-    if (caRunCount(p, n) < 4) return NO;
-    if (outFields) *outFields = f;
-    return YES;
-}
-
-static void bruteCa(NSData *d) {
-    const uint8_t *p = d.bytes;
-    NSUInteger n = d.length;
-    NSUInteger N = MIN(n, (NSUInteger)256);
-    uint8_t *buf = (uint8_t *)malloc(N);
-    if (!buf) return;
-    int found = 0;
-    for (int off = 0; off <= 8; off++) {
-        if ((NSUInteger)off + 64 > N) break;
-        NSUInteger m = N - off;
-        for (int k = 0; k < 256; k++) {
-            for (NSUInteger i = 0; i < m; i++) buf[i] = p[off + i] ^ (uint8_t)k;
-            int f = 0;
-            if (caCandidate(buf, m, &f)) {
-                found++;
-                logLine([NSString stringWithFormat:@"CAX1 off=%d key=%02x fields=%d hex=%@",
-                         off, k, f, hexBytes(buf, MIN(m, (NSUInteger)64))]);
-            }
+static void diffData(NSData *a, NSData *b, NSString *name) {
+    const uint8_t *pa = a.bytes, *pb = b.bytes;
+    NSUInteger n = MIN(a.length, b.length);
+    int total = 0;
+    NSMutableString *s = [NSMutableString string];
+    for (NSUInteger i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) {
+            total++;
+            if (total <= 80) [s appendFormat:@"%lu:%02x>%02x ", (unsigned long)i, pa[i], pb[i]];
         }
     }
-    for (int off = 0; off <= 4; off++) {
-        if ((NSUInteger)off + 64 > N) break;
-        NSUInteger m = N - off;
-        for (int s = 0; s < 256; s++) {
-            for (NSUInteger i = 0; i < m; i++) buf[i] = (uint8_t)(p[off + i] + s);
-            int f = 0;
-            if (caCandidate(buf, m, &f)) {
-                found++;
-                logLine([NSString stringWithFormat:@"CAADD off=%d add=%d fields=%d hex=%@",
-                         off, s, f, hexBytes(buf, MIN(m, (NSUInteger)64))]);
-            }
-        }
-    }
-    for (int s = 0; s < 95; s++) {
-        for (NSUInteger i = 0; i < N; i++) {
-            uint8_t c = p[i];
-            if (c >= 0x20 && c <= 0x7e) buf[i] = (uint8_t)(0x20 + ((c - 0x20 + s) % 95));
-            else buf[i] = c;
-        }
-        int f = 0;
-        if (caCandidate(buf, N, &f)) {
-            found++;
-            logLine([NSString stringWithFormat:@"CACAE s=%d fields=%d hex=%@",
-                     s, f, hexBytes(buf, MIN(N, (NSUInteger)64))]);
-        }
-    }
-    for (int off = 0; off <= 4 && found < 12; off++) {
-        if ((NSUInteger)off + 64 > N) break;
-        NSUInteger m = N - off;
-        for (int k0 = 0; k0 < 256 && found < 12; k0++) {
-            for (int k1 = 0; k1 < 256 && found < 12; k1++) {
-                for (NSUInteger i = 0; i < m; i++) buf[i] = p[off + i] ^ (uint8_t)((i & 1) ? k1 : k0);
-                int f = 0;
-                if (caCandidate(buf, m, &f)) {
-                    found++;
-                    logLine([NSString stringWithFormat:@"CAX2 off=%d k0=%02x k1=%02x fields=%d hex=%@",
-                             off, k0, k1, f, hexBytes(buf, MIN(m, (NSUInteger)64))]);
-                }
-            }
-        }
-    }
-    logLine([NSString stringWithFormat:@"CABRUTE done found=%d", found]);
-    free(buf);
+    logLine([NSString stringWithFormat:@"CADIFF %@ size=%lu total=%d %@", name, (unsigned long)n, total, s]);
 }
 
-#pragma mark - .ca watcher (100 ms polling)
+#pragma mark - .ca watcher (100 ms) + diff
 
 static void startCaWatcher(void) {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         int lastCount = -1;
         long long lastMtime = 0;
-        double lastBurst = 0;
         while (1) {
             usleep(100000);
             @autoreleasepool {
@@ -379,6 +148,7 @@ static void startCaWatcher(void) {
                 NSArray *list = [fm contentsOfDirectoryAtPath:docs error:nil];
                 int count = 0;
                 long long newest = 0;
+                NSString *newestName = nil;
                 for (NSString *n in list) {
                     if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
                     count++;
@@ -386,19 +156,22 @@ static void startCaWatcher(void) {
                     NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
                     NSDate *mt = at[NSFileModificationDate];
                     long long m = mt ? (long long)[mt timeIntervalSince1970] : 0;
-                    if (m > newest) newest = m;
+                    if (m > newest) { newest = m; newestName = n; }
                 }
-                if (count != lastCount || newest != lastMtime) {
+                if (newestName && (count != lastCount || newest != lastMtime)) {
                     lastCount = count;
                     lastMtime = newest;
-                    struct timeval tv;
-                    gettimeofday(&tv, NULL);
-                    double now = (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
-                    if (gRollKlass && (now - lastBurst) > 1.5) {
-                        lastBurst = now;
-                        logLine([NSString stringWithFormat:@"CANEWFILE count=%d newest=%lld", count, newest]);
-                        burstScan(@"w");
+                    NSString *full = [docs stringByAppendingPathComponent:newestName];
+                    NSData *d = [NSData dataWithContentsOfFile:full];
+                    logLine([NSString stringWithFormat:@"CANEWFILE count=%d name=%@ size=%lu",
+                             count, newestName, (unsigned long)d.length]);
+                    NSData *prev = gPrevCa[@(d.length)];
+                    if (prev && prev.length == d.length) {
+                        diffData(prev, d, newestName);
+                    } else {
+                        logLine([NSString stringWithFormat:@"CADIFF %@ first-of-size=%lu", newestName, (unsigned long)d.length]);
                     }
+                    gPrevCa[@(d.length)] = d;
                 }
             }
         }
@@ -432,33 +205,6 @@ static void scanCaFiles(void) {
         NSDictionary *e = cas[i];
         logLine([NSString stringWithFormat:@"CANEW %@ size=%llu mtime=%lld",
                  e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
-    }
-    if (cas.count > 0) {
-        NSDictionary *e = cas.lastObject;
-        NSData *d = [NSData dataWithContentsOfFile:e[@"path"]];
-        const uint8_t *p = d.bytes;
-        NSUInteger n = d.length;
-        NSUInteger lim = MIN(n, (NSUInteger)2048);
-        for (NSUInteger off = 0; off < lim; off += 32) {
-            NSUInteger len = MIN((NSUInteger)32, lim - off);
-            logLine([NSString stringWithFormat:@"CAHEX %@ %lu %@",
-                     e[@"name"], (unsigned long)off, hexBytes(p + off, len)]);
-        }
-        logLine([NSString stringWithFormat:@"CAHEXDONE %@ total=%lu", e[@"name"], (unsigned long)n]);
-        NSMutableString *runs = [NSMutableString string];
-        NSUInteger j = 0, nr = 0;
-        while (j < n && nr < 40) {
-            if (p[j] >= 0x20 && p[j] <= 0x7e) {
-                NSUInteger s2 = j;
-                while (j < n && p[j] >= 0x20 && p[j] <= 0x7e) j++;
-                if (j - s2 >= 6) {
-                    NSString *t = [[NSString alloc] initWithBytes:p + s2 length:(j - s2) encoding:NSUTF8StringEncoding];
-                    if (t) { [runs appendFormat:@"[%lu+%lu]%@ | ", (unsigned long)s2, (unsigned long)(j - s2), t]; nr++; }
-                }
-            } else j++;
-        }
-        logLine([NSString stringWithFormat:@"CASTR %@ %@", e[@"name"], runs]);
-        bruteCa(d);
     }
     logLine(@"CA dump done");
     updateStat([NSString stringWithFormat:@"ca: %lu", (unsigned long)cas.count], UIColor.whiteColor);
@@ -765,11 +511,8 @@ static void setup(void) {
         if (p_thread_attach) p_thread_attach(dom);
 
         gRollKlass = findClass("RollClientActionV2");
-        gSubKlass = findClass("RollSubResult");
         logLine([NSString stringWithFormat:@"RollClientActionV2 klass=%p selfcheck=%@",
                  gRollKlass, klassNameOf((uintptr_t)gRollKlass) ?: @"(null)"]);
-        logLine([NSString stringWithFormat:@"RollSubResult klass=%p selfcheck=%@",
-                 gSubKlass, klassNameOf((uintptr_t)gSubKlass) ?: @"(null)"]);
         gSetupDone = YES;
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"exc %@", e.reason]);
