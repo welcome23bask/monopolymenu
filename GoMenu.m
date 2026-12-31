@@ -37,23 +37,9 @@ static void logLine(NSString *s) {
     @synchronized (gFH) { [gFH writeData:data]; }
 }
 
-typedef void *Il2CppClass;
-typedef void *MethodInfo;
-
-static void *(*p_domain_get)(void);
-static void **(*p_get_assemblies)(void *domain, size_t *size);
-static void *(*p_assembly_get_image)(void *asm_);
-static int (*p_image_get_class_count)(void *image);
-static void *(*p_image_get_class)(void *image, int idx);
-static const char *(*p_class_get_name)(void *klass);
-static void *(*p_class_get_method_from_name)(void *klass, const char *name, int args);
-static void (*p_thread_attach)(void *domain);
-
 static UILabel *gLabel;
 static UILabel *gStat;
 static UIWindow *gWin;
-static BOOL gSetupDone;
-static void *gRollKlass;
 
 static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
@@ -66,51 +52,6 @@ static void updateStat(NSString *t, UIColor *c) {
             if (c) gStat.textColor = c;
         }
     });
-}
-
-static void *findClass(const char *name) {
-    if (!p_get_assemblies || !p_assembly_get_image || !p_image_get_class_count ||
-        !p_image_get_class || !p_class_get_name || !p_domain_get) return NULL;
-    size_t n = 0;
-    void **asms = p_get_assemblies(p_domain_get(), &n);
-    if (!asms) return NULL;
-    for (size_t i = 0; i < n; i++) {
-        void *img = p_assembly_get_image(asms[i]);
-        if (!img) continue;
-        int c = p_image_get_class_count(img);
-        for (int j = 0; j < c; j++) {
-            void *k = p_image_get_class(img, j);
-            const char *nm = k ? p_class_get_name(k) : NULL;
-            if (nm && strcmp(nm, name) == 0) return k;
-        }
-    }
-    return NULL;
-}
-
-#pragma mark - helpers
-
-static NSString *safeCStr(uintptr_t addr, size_t maxLen) {
-    if (addr < 0x1000) return nil;
-    char buf[64];
-    size_t n = maxLen < sizeof(buf) - 1 ? maxLen : sizeof(buf) - 1;
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), addr, n, (vm_address_t)buf, &got) != KERN_SUCCESS) return nil;
-    if (got == 0) return nil;
-    buf[got] = 0;
-    for (size_t i = 0; i < got; i++) {
-        unsigned char c = (unsigned char)buf[i];
-        if (c == 0) break;
-        if (c < 0x20 || c > 0x7e) return nil;
-    }
-    return [NSString stringWithUTF8String:buf];
-}
-
-static NSString *klassNameOf(uintptr_t klassp) {
-    if (klassp < 0x100000000ULL) return nil;
-    uintptr_t namep = 0;
-    vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), klassp + 0x10, 8, (vm_address_t)&namep, &got) != KERN_SUCCESS || got < 8) return nil;
-    return safeCStr(namep, 48);
 }
 
 static NSString *hexBytes(const void *buf, size_t n) {
@@ -128,7 +69,7 @@ static void diffData(NSData *a, NSData *b, NSString *name) {
     for (NSUInteger i = 0; i < n; i++) {
         if (pa[i] != pb[i]) {
             total++;
-            if (total <= 80) [s appendFormat:@"%lu:%02x>%02x ", (unsigned long)i, pa[i], pb[i]];
+            if (total <= 120) [s appendFormat:@"%lu:%02x>%02x ", (unsigned long)i, pa[i], pb[i]];
         }
     }
     logLine([NSString stringWithFormat:@"CADIFF %@ size=%lu total=%d %@", name, (unsigned long)n, total, s]);
@@ -494,31 +435,6 @@ static void installNetHooks(void) {
     logLine(@"net hooks installed");
 }
 
-static void setup(void) {
-    @try {
-        p_domain_get = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-        p_get_assemblies = dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
-        p_assembly_get_image = dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
-        p_image_get_class_count = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
-        p_image_get_class = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
-        p_class_get_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
-        p_class_get_method_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
-        p_thread_attach = dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-
-        if (!p_domain_get || !p_class_get_method_from_name) return;
-        void *dom = p_domain_get();
-        if (!dom) return;
-        if (p_thread_attach) p_thread_attach(dom);
-
-        gRollKlass = findClass("RollClientActionV2");
-        logLine([NSString stringWithFormat:@"RollClientActionV2 klass=%p selfcheck=%@",
-                 gRollKlass, klassNameOf((uintptr_t)gRollKlass) ?: @"(null)"]);
-        gSetupDone = YES;
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"exc %@", e.reason]);
-    }
-}
-
 @interface MMBtn : NSObject
 - (void)copyTapped:(id)s;
 - (void)markTapped:(id)s;
@@ -617,18 +533,11 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=DIFF1 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
     setTrustPrefs();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tt) {
-            if (!gSetupDone) setup();
-            if (gSetupDone) [tt invalidate];
-        }];
-    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
