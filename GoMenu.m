@@ -111,7 +111,7 @@ static void hookDeviceCheck(void) {
             Method mg = class_getInstanceMethod(dc, NSSelectorFromString(@"generateKeyWithCompletionHandler:"));
             if (mg) {
                 method_setImplementation(mg, imp_implementationWithBlock(^(id me, id handler) {
-                    logLine(@"DCAppAttest generateKey (no callback)");
+                    logLine(@"DCAppAttest generateKey (stalled)");
                 }));
             }
             Method ma = class_getInstanceMethod(dc, NSSelectorFromString(@"attestKey:clientDataHash:completionHandler:"));
@@ -334,10 +334,11 @@ static void buildOverlay(void) {
                                dispatch_get_main_queue(), ^{ buildOverlay(); });
             return;
         }
+        CGFloat H = UIScreen.mainScreen.bounds.size.height;
         gWin = [[MMWindow alloc] initWithWindowScene:sc];
         gWin.windowLevel = UIWindowLevelAlert + 102;
         gWin.backgroundColor = UIColor.clearColor;
-        gWin.frame = CGRectMake(0, 0, 320, 44);
+        gWin.frame = CGRectMake(0, H - 130, 320, 44);
         gWin.rootViewController = [UIViewController new];
         gWin.hidden = NO;
 
