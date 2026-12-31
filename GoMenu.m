@@ -60,7 +60,7 @@ static void *findClass(const char *name) {
     return NULL;
 }
 
-#pragma mark - safe memory helpers (never crash: every read goes through vm_read_overwrite)
+#pragma mark - safe memory helpers
 
 static NSString *safeCStr(uintptr_t addr, size_t maxLen) {
     if (addr < 0x1000) return nil;
@@ -84,6 +84,81 @@ static NSString *klassNameOf(uintptr_t klassp) {
     vm_size_t got = 0;
     if (vm_read_overwrite(mach_task_self(), klassp + 0x10, 8, (vm_address_t)&namep, &got) != KERN_SUCCESS || got < 8) return nil;
     return safeCStr(namep, 48);
+}
+
+#pragma mark - gzip
+
+typedef struct {
+    const unsigned char *next_in;
+    unsigned int avail_in;
+    unsigned long total_in;
+    unsigned char *next_out;
+    unsigned int avail_out;
+    unsigned long total_out;
+    const char *msg;
+    void *state;
+    void *zalloc;
+    void *zfree;
+    void *opaque;
+    int data_type;
+    unsigned long adler;
+    unsigned long reserved;
+} zstream_t;
+
+static NSData *gunzipData(NSData *in) {
+    if (in.length < 4) return nil;
+    const uint8_t *b = in.bytes;
+    if (!(b[0] == 0x1f && b[1] == 0x8b)) return nil;
+    static void *h;
+    static int (*init2)(zstream_t *, int, const char *, int);
+    static int (*inf)(zstream_t *, int);
+    static int (*zend)(zstream_t *);
+    if (!h) {
+        h = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY);
+        if (!h) return nil;
+        init2 = dlsym(h, "inflateInit2_");
+        inf = dlsym(h, "inflate");
+        zend = dlsym(h, "inflateEnd");
+        if (!init2 || !inf || !zend) return nil;
+    }
+    zstream_t z;
+    memset(&z, 0, sizeof(z));
+    size_t cap = 1 << 20;
+    unsigned char *out = malloc(cap);
+    if (!out) return nil;
+    z.next_in = b;
+    z.avail_in = (unsigned)in.length;
+    z.next_out = out;
+    z.avail_out = (unsigned)cap;
+    if (init2(&z, 15 + 32, "1.2.11", (int)sizeof(zstream_t)) != 0) { free(out); return nil; }
+    int r = inf(&z, 4);
+    size_t produced = cap - z.avail_out;
+    zend(&z);
+    if (r != 1) { free(out); return nil; }
+    NSData *d = [NSData dataWithBytes:out length:produced];
+    free(out);
+    return d;
+}
+
+static NSString *hexOf(NSData *d, NSUInteger maxLen) {
+    if (!d.length) return @"";
+    const uint8_t *b = d.bytes;
+    NSUInteger n = d.length < maxLen ? d.length : maxLen;
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 3];
+    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x ", b[i]];
+    return s;
+}
+
+static NSString *ascOf(NSData *d, NSUInteger maxLen) {
+    if (!d.length) return @"";
+    const uint8_t *b = d.bytes;
+    NSUInteger n = d.length < maxLen ? d.length : maxLen;
+    NSMutableString *s = [NSMutableString stringWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) {
+        uint8_t c = b[i];
+        [s appendFormat:@"%c", (c >= 0x20 && c < 0x7f) ? c : '.'];
+    }
+    return s;
 }
 
 #pragma mark - integrity hooks
@@ -159,16 +234,16 @@ static void setTrustPrefs(void) {
 
 #pragma mark - object probe / scan
 
-static uintptr_t gProbed[32];
+static uintptr_t gProbed[64];
 static int gProbedN;
+static int gRawN;
 
 static BOOL alreadyProbed(uintptr_t a) {
     for (int i = 0; i < gProbedN; i++) if (gProbed[i] == a) return YES;
     return NO;
 }
-static void markProbed(uintptr_t a) { if (gProbedN < 32) gProbed[gProbedN++] = a; }
+static void markProbed(uintptr_t a) { if (gProbedN < 64) gProbed[gProbedN++] = a; }
 
-// Read a pointer field, resolve the pointee's class name.
 static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr, uintptr_t *outObj) {
     uintptr_t p = 0;
     vm_size_t g = 0;
@@ -183,7 +258,6 @@ static NSString *fieldKlassName(uintptr_t inst, int off, uintptr_t *outPtr, uint
     return kn;
 }
 
-// If the pointee is an Int32[] with 1..8 entries all in 1..6, return the dice text.
 static NSString *diceInField(uintptr_t inst, int off) {
     uintptr_t p = 0;
     NSString *kn = fieldKlassName(inst, off, &p, NULL);
@@ -200,8 +274,21 @@ static NSString *diceInField(uintptr_t inst, int off) {
     return s;
 }
 
-// Print every pointer field of an instance with the pointee's class name, plus any Int32[] contents.
 static void probeInstance(uintptr_t inst) {
+    if (gRawN < 10) {
+        gRawN++;
+        uint8_t raw[0xE8];
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), inst + 0x10, sizeof(raw), (vm_address_t)raw, &got) == KERN_SUCCESS && got == sizeof(raw)) {
+            NSMutableString *r = [NSMutableString string];
+            for (int i = 0; i < 0xE8; i += 8) {
+                uintptr_t v;
+                memcpy(&v, raw + i, 8);
+                if (v) [r appendFormat:@"%03x=%016lx ", 0x10 + i, (unsigned long)v];
+            }
+            logLine([NSString stringWithFormat:@"raw inst=%p %@", (void *)inst, r]);
+        }
+    }
     NSMutableString *s = [NSMutableString string];
     for (int off = 0x10; off <= 0xF0; off += 8) {
         uintptr_t p = 0;
@@ -322,7 +409,16 @@ static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *
     logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
              (unsigned long)d.length, (long)(e ? e.code : 0)]);
     if (p.length && ([p containsString:@"clientactionsequences"] || [p containsString:@"roll"] || [p containsString:@"dice"])) {
-        logLine([NSString stringWithFormat:@"BODY %@", bodyText(d, 1800)]);
+        NSHTTPURLResponse *hr = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
+        logLine([NSString stringWithFormat:@"RHEAD ct=%@ ce=%@", hr.allHeaderFields[@"Content-Type"] ?: @"-", hr.allHeaderFields[@"Content-Encoding"] ?: @"-"]);
+        logLine([NSString stringWithFormat:@"HEX %@", hexOf(d, 400)]);
+        logLine([NSString stringWithFormat:@"ASC %@", ascOf(d, 400)]);
+        NSData *gz = gunzipData(d);
+        if (gz.length) {
+            logLine([NSString stringWithFormat:@"GUNZIP len=%lu", (unsigned long)gz.length]);
+            logLine([NSString stringWithFormat:@"GHEX %@", hexOf(gz, 600)]);
+            logLine([NSString stringWithFormat:@"GASC %@", ascOf(gz, 600)]);
+        }
         scheduleScans();
     }
 }
