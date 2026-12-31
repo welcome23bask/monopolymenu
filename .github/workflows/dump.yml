@@ -5,34 +5,46 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: get ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download clean -p '*.ipa' -D .
+      - name: unpack
+        run: |
+          mkdir -p work
+          cd work
+          unzip -q ../*.ipa
+          cd ..
       - name: disasm
         run: |
+          python3 -m pip install --quiet --break-system-packages capstone || python3 -m pip install --quiet --user capstone
           python3 - <<'EOF'
-          import glob, struct, subprocess, sys
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "capstone"])
+          import glob, os, struct, sys
           import capstone
-          binp = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")
-          if not binp:
-              import os
+          cands = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")
+          if not cands:
               for root, dirs, files in os.walk("work"):
                   for f in files:
                       if f == "UnityFramework":
-                          binp.append(os.path.join(root, f))
-          path = binp[0]
+                          cands.append(os.path.join(root, f))
+          if not cands:
+              print("NO BINARY FOUND")
+              for root, dirs, files in os.walk("work"):
+                  print(root, files[:5])
+              sys.exit(1)
+          path = cands[0]
           print("BIN", path)
           data = open(path, "rb").read()
+          print("SIZE", len(data))
           magic = struct.unpack(">I", data[:4])[0]
           base = 0
           if magic == 0xcafebabe:
               n = struct.unpack(">I", data[4:8])[0]
-              offs = []
-              for k in range(n):
-                  o = struct.unpack(">I", data[8 + k*20 + 8 : 8 + k*20 + 12])[0]
-                  offs.append(o)
+              offs = [struct.unpack(">I", data[8 + k*20 + 8 : 8 + k*20 + 12])[0] for k in range(n)]
               base = offs[0]
-              print("FAT slices", n, "base", hex(base))
-          elif magic == 0xfeedfacf or magic == 0xcffaedfe:
-              print("THIN")
+              print("FAT slices", n, "offsets", [hex(o) for o in offs])
+          else:
+              print("THIN magic", hex(magic))
           rvas = [("Cmwc", 0x2679110), ("SetSeed", 0x2679678),
                   ("NextMax", 0x267928C), ("NextMinMax", 0x2679380),
                   ("CappedCtor", 0x267A544), ("DecorCtor", 0x267B414),
