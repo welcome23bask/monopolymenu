@@ -7,12 +7,16 @@
 #import <stdio.h>
 #import <unistd.h>
 #import <sys/time.h>
+#import <Security/Security.h>
 
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
 static NSMutableDictionary *gWatched;
 static NSMutableSet *gSeenCa;
+static NSMutableDictionary *gFileSnap;
+static NSMutableDictionary *gKeySnap;
+static int gCaCount;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -23,6 +27,8 @@ static void logInit(void) {
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
     gWatched = [NSMutableDictionary new];
     gSeenCa = [NSMutableSet new];
+    gFileSnap = [NSMutableDictionary new];
+    gKeySnap = [NSMutableDictionary new];
 }
 
 static void logLine(NSString *s) {
@@ -54,25 +60,48 @@ static void updateStat(NSString *t, UIColor *c) {
     });
 }
 
-#pragma mark - pref + .ca watcher
+#pragma mark - helpers
 
-static NSArray *watchedKeys(void) {
-    return @[@"In_Session_Random_Index",
-             @"Times_Go_Button_Pressed_In_Session",
-             @"HasAutoRolled",
-             @"last_session",
-             @"first_day_opened_V2",
-             @"time_to_roll_session_index_local_count_61667760",
-             @"time_to_roll_session_index_local_date_61667760",
-             @"Login_Time"];
+static uint64_t fnv1a(const void *buf, size_t len) {
+    const unsigned char *p = buf;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
 }
+
+static NSString *hexStr(NSData *d, NSUInteger max) {
+    NSUInteger n = d.length < max ? d.length : max;
+    const uint8_t *b = d.bytes;
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
+    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
+    return s;
+}
+
+static NSString *hexRange(NSData *d, NSUInteger off, NSUInteger len) {
+    if (off >= d.length) return @"";
+    NSUInteger avail = d.length - off;
+    NSUInteger n = len < avail ? len : avail;
+    const uint8_t *b = (const uint8_t *)d.bytes + off;
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
+    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
+    return s;
+}
+
+static NSString *shortPath(NSString *full) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *cont = [docs stringByDeletingLastPathComponent];
+    if ([full hasPrefix:cont]) return [full substringFromIndex:cont.length];
+    return full;
+}
+
+#pragma mark - pref watcher (every key)
 
 static void pollDefaults(void) {
     @try {
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        for (NSString *k in watchedKeys()) {
-            id v = [ud objectForKey:k];
-            NSString *vs = v ? [v description] : @"(nil)";
+        NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+        for (NSString *k in d) {
+            NSString *vs = [d[k] description];
+            if (vs.length > 160) vs = [[vs substringToIndex:160] stringByAppendingString:@"…"];
             NSString *prev = gWatched[k];
             if (!prev || ![prev isEqualToString:vs]) {
                 gWatched[k] = vs;
@@ -84,32 +113,181 @@ static void pollDefaults(void) {
     }
 }
 
+#pragma mark - .ca watcher (new + deleted + raw bytes)
+
 static void pollCa(void) {
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         NSArray *list = [fm contentsOfDirectoryAtPath:docs error:nil];
+        NSMutableSet *now = [NSMutableSet set];
         for (NSString *n in list) {
             if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
+            [now addObject:n];
             if ([gSeenCa containsObject:n]) continue;
             [gSeenCa addObject:n];
             NSString *full = [docs stringByAppendingPathComponent:n];
             NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
             unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
             logLine([NSString stringWithFormat:@"CANEW %@ size=%llu", n, sz]);
+            NSData *d = [NSData dataWithContentsOfFile:full];
+            if (d.length) {
+                logLine([NSString stringWithFormat:@"CAHEAD %@ %@", n, hexRange(d, 0, 160)]);
+                logLine([NSString stringWithFormat:@"CATAIL %@ %@", n,
+                         hexRange(d, d.length > 80 ? d.length - 80 : 0, 80)]);
+            }
         }
+        for (NSString *n in gSeenCa.allObjects) {
+            if (![now containsObject:n]) {
+                logLine([NSString stringWithFormat:@"CADEL %@", n]);
+                [gSeenCa removeObject:n];
+            }
+        }
+        gCaCount = (int)now.count;
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"CA exc %@", e.reason]);
     }
 }
 
+#pragma mark - container file diff
+
+static void walkFiles(NSString *dir, NSMutableArray *out, int depth) {
+    if (depth > 4 || out.count > 600) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *n in items) {
+        if (out.count > 600) return;
+        NSString *full = [dir stringByAppendingPathComponent:n];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&isDir]) continue;
+        if (isDir) {
+            if ([n isEqualToString:@"Caches"] || [n isEqualToString:@"Snapshots"]) continue;
+            walkFiles(full, out, depth + 1);
+        } else {
+            if ([n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
+            if ([n isEqualToString:@"golog.txt"]) continue;
+            [out addObject:full];
+        }
+    }
+}
+
+static void logFileDiff(NSString *rel, NSData *old, NSData *neu) {
+    const uint8_t *o = old.bytes, *n = neu.bytes;
+    size_t ol = old.length, nl = neu.length;
+    size_t m = ol < nl ? ol : nl;
+    size_t i = 0;
+    while (i < m && o[i] == n[i]) i++;
+    size_t start = i > 8 ? i - 8 : 0;
+    NSMutableString *so = [NSMutableString string], *sn = [NSMutableString string];
+    for (size_t k = start; k < start + 48; k++) {
+        if (k < ol) [so appendFormat:@"%02x", o[k]];
+        if (k < nl) [sn appendFormat:@"%02x", n[k]];
+    }
+    logLine([NSString stringWithFormat:@"FILEDIFF %@ off=%zu oldLen=%zu newLen=%zu old=%@ new=%@",
+             rel, i, ol, nl, so, sn]);
+}
+
+static void pollFiles(void) {
+    @try {
+        NSMutableArray *files = [NSMutableArray array];
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *lib = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+        walkFiles(docs, files, 0);
+        walkFiles(lib, files, 0);
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSString *full in files) {
+            [seen addObject:full];
+            NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:full error:nil];
+            unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
+            if (sz > 262144) continue;
+            NSData *d = [NSData dataWithContentsOfFile:full];
+            if (!d) continue;
+            uint64_t h = fnv1a(d.bytes, d.length);
+            NSDictionary *prev = gFileSnap[full];
+            NSString *rel = shortPath(full);
+            if (!prev) {
+                logLine([NSString stringWithFormat:@"FILENEW %@ sz=%llu h=%016llx", rel, sz, h]);
+                if (d.length <= 512)
+                    logLine([NSString stringWithFormat:@"FILEHEX %@ %@", rel, hexStr(d, 512)]);
+            } else if ([prev[@"h"] unsignedLongLongValue] != h) {
+                NSData *old = prev[@"d"];
+                logLine([NSString stringWithFormat:@"FILECHG %@ sz=%llu h=%016llx", rel, sz, h]);
+                if (old && old.length) logFileDiff(rel, old, d);
+                else logLine([NSString stringWithFormat:@"FILEHEX %@ %@", rel, hexStr(d, 128)]);
+            }
+            gFileSnap[full] = @{@"h": @(h), @"d": (d.length <= 8192 ? d : [NSData data])};
+        }
+        for (NSString *full in gFileSnap.allKeys) {
+            if (![seen containsObject:full]) {
+                logLine([NSString stringWithFormat:@"FILEDEL %@", shortPath(full)]);
+                [gFileSnap removeObjectForKey:full];
+            }
+        }
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"FILE exc %@", e.reason]);
+    }
+}
+
+#pragma mark - keychain diff
+
+static void pollKeychain(void) {
+    @try {
+        NSArray *classes = @[(id)kSecClassGenericPassword, (id)kSecClassInternetPassword, (id)kSecClassKey];
+        NSMutableDictionary *now = [NSMutableDictionary new];
+        for (id cls in classes) {
+            NSDictionary *q = @{(id)kSecClass: cls,
+                                (id)kSecReturnAttributes: @YES,
+                                (id)kSecReturnData: @YES,
+                                (id)kSecMatchLimit: (id)kSecMatchLimitAll};
+            CFTypeRef res = NULL;
+            OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &res);
+            if (st != errSecSuccess || !res) continue;
+            NSArray *items = (__bridge_transfer NSArray *)res;
+            if (![items isKindOfClass:NSArray.class]) continue;
+            for (NSDictionary *it in items) {
+                if (![it isKindOfClass:NSDictionary.class]) continue;
+                id svc = it[(id)kSecAttrService];
+                id acct = it[(id)kSecAttrAccount];
+                id agrp = it[(id)kSecAttrAccessGroup];
+                NSData *dat = it[(id)kSecValueData];
+                if (![dat isKindOfClass:NSData.class]) dat = [NSData data];
+                NSString *key = [NSString stringWithFormat:@"%@|%@|%@|%@",
+                                 cls, svc ?: @"-", acct ?: @"-", agrp ?: @"-"];
+                uint64_t h = fnv1a(dat.bytes, dat.length);
+                NSString *val = [NSString stringWithFormat:@"%llu|%016llx",
+                                 (unsigned long long)dat.length, h];
+                now[key] = val;
+                if (!gKeySnap[key] || ![gKeySnap[key] isEqualToString:val]) {
+                    logLine([NSString stringWithFormat:@"KEYCHG %@ len=%lu h=%016llx data=%@",
+                             key, (unsigned long)dat.length, h, hexStr(dat, 96)]);
+                }
+            }
+        }
+        for (NSString *k in gKeySnap.allKeys) {
+            if (!now[k]) logLine([NSString stringWithFormat:@"KEYDEL %@", k]);
+        }
+        gKeySnap = now;
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"KC exc %@", e.reason]);
+    }
+}
+
 static void startWatcher(void) {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        int tick = 0;
         while (1) {
             usleep(400000);
             @autoreleasepool {
                 pollDefaults();
                 pollCa();
+                if ((tick % 3) == 0) {
+                    pollFiles();
+                    pollKeychain();
+                }
+                if ((tick % 5) == 0) {
+                    updateStat([NSString stringWithFormat:@"ca files: %d", gCaCount], UIColor.whiteColor);
+                }
+                tick++;
             }
         }
     });
@@ -290,6 +468,8 @@ static void installNetHooks(void) {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         pollDefaults();
         pollCa();
+        pollFiles();
+        pollKeychain();
     });
 }
 @end
@@ -376,7 +556,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE2 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE3 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
