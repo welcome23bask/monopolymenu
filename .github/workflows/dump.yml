@@ -41,18 +41,21 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
+          keys = ["pseudorandom", "randomstate", "dicerolllogic", "diceroll", "irandom"]
           hits = []
           for i, l in enumerate(lines):
               m = re.search(r'\b(?:class|struct|interface|enum)\s+(\w+)', l)
-              if m and "stateful" in m.group(1).lower():
-                  hits.append((i, m.group(1)))
+              if m:
+                  n = m.group(1).lower()
+                  if any(k in n for k in keys):
+                      hits.append((i, m.group(1)))
           print("MATCHES", len(hits))
           for i, n in hits:
               print(i, n)
           print("#### BODIES ####")
           for i, n in hits:
               print("=" * 30, i, n)
-              for k in range(i, min(len(lines), i + 130)):
+              for k in range(i, min(len(lines), i + 150)):
                   print(lines[k][:190])
           print("DONE")
           EOF
