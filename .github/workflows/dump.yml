@@ -41,22 +41,27 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          print("TOTAL LINES", len(lines))
-          words = ["loot", "dice", "generator", "rollservice", "random"]
-          shown = 0
+          keys = ["lootgenerator", "loottable", "lootgeneration", "diceservice", "diceroll",
+                  "rollservice", "dicevm", "rollaction", "rollclientaction", "rollsubresult",
+                  "randomservice", "seededrandom", "dicerandom", "dicecontroller", "lootroll"]
+          hits = []
           for i, l in enumerate(lines):
               m = re.search(r'\bclass\s+(\w+)', l)
-              if not m:
-                  continue
-              name = m.group(1)
-              low = name.lower()
-              if not any(w in low for w in words):
-                  continue
-              print("=" * 25, "LINE", i, name)
-              for k in range(i, min(len(lines), i + 90)):
-                  print(lines[k][:180])
-              shown += 1
-              if shown >= 30:
-                  break
-          print("DONE shown", shown)
+              if m and any(k in m.group(1).lower() for k in keys):
+                  hits.append((i, m.group(1)))
+          print("MATCHES", len(hits))
+          for i, n in hits[:120]:
+              print(i, n)
+          print("#### BODIES ####")
+          for i, n in hits[:14]:
+              print("=" * 30, i, n)
+              for k in range(i, min(len(lines), i + 110)):
+                  print(lines[k][:190])
+          print("#### DICE_ROLL STRINGS ####")
+          c = 0
+          for i, l in enumerate(lines):
+              if "DICE_ROLL" in l and c < 40:
+                  print(i, l.strip()[:190])
+                  c += 1
+          print("DONE")
           EOF
