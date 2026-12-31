@@ -41,21 +41,22 @@ jobs:
           python3 - "$OUTDIR/dump.cs" <<'EOF'
           import re, sys
           lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
-          for want in ["IntegrityService", "IntegrityExecutionBehavior", "IntegrityIosBridge"]:
-              for i, l in enumerate(lines):
-                  if re.search(r'\bclass\s+' + want + r'\b', l):
-                      print("=" * 20, want, "line", i)
-                      k = i
-                      end = min(len(lines), i + 170)
-                      while k < end:
-                          print(lines[k][:200])
-                          k += 1
-                      break
-          print("=" * 20, "lines with PreCommitGameIntegrity / GameIntegrity")
-          cnt = 0
-          for l in lines:
-              if ("PreCommitGameIntegrity" in l or "GameIntegrity" in l or "TrustCheck" in l) and cnt < 60:
-                  print(l.strip()[:200])
-                  cnt += 1
-          print("done")
+          print("TOTAL LINES", len(lines))
+          words = ["loot", "dice", "generator", "rollservice", "random"]
+          shown = 0
+          for i, l in enumerate(lines):
+              m = re.search(r'\bclass\s+(\w+)', l)
+              if not m:
+                  continue
+              name = m.group(1)
+              low = name.lower()
+              if not any(w in low for w in words):
+                  continue
+              print("=" * 25, "LINE", i, name)
+              for k in range(i, min(len(lines), i + 90)):
+                  print(lines[k][:180])
+              shown += 1
+              if shown >= 30:
+                  break
+          print("DONE shown", shown)
           EOF
