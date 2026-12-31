@@ -8,13 +8,11 @@
 #import <string.h>
 #import <stdio.h>
 #import <unistd.h>
-#import <fcntl.h>
 #import <sys/time.h>
 
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
-static __thread int gInHook;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -230,46 +228,184 @@ static void scanForRollObjects(NSString *tag) {
              tag, hits, gRegionCount, scanned / (1024 * 1024)]);
 }
 
-#pragma mark - write() interpose: catch .ca writes
+static void burstScan(NSString *tag) {
+    for (int i = 0; i < 10; i++) {
+        scanForRollObjects([NSString stringWithFormat:@"%@%d", tag, i]);
+        usleep(150000);
+    }
+}
 
-static ssize_t my_write(int fd, const void *buf, size_t n);
+#pragma mark - .ca decode brute force
 
-__attribute__((used)) static struct {
-    const void *replacement;
-    const void *replacee;
-} _interpose_write __attribute__((section("__DATA,__interpose"))) = {
-    (const void *)(uintptr_t)&my_write,
-    (const void *)(uintptr_t)&write
-};
+static uint64_t caVarint(const uint8_t *p, NSUInteger len, NSUInteger *pos) {
+    uint64_t v = 0; int shift = 0;
+    while (*pos < len && shift <= 63) {
+        uint8_t b = p[*pos];
+        (*pos)++;
+        v |= ((uint64_t)(b & 0x7f)) << shift;
+        if ((b & 0x80) == 0) break;
+        shift += 7;
+    }
+    return v;
+}
 
-static NSString *gLastCaPath;
+static int pbFields(const uint8_t *p, NSUInteger n) {
+    NSUInteger pos = 0;
+    int fields = 0;
+    while (pos < n) {
+        uint64_t key = caVarint(p, n, &pos);
+        if (pos > n) return -1;
+        uint32_t f = (uint32_t)(key >> 3);
+        uint32_t w = (uint32_t)(key & 7);
+        if (f == 0 || f > 2000000) return -1;
+        if (w == 0) {
+            NSUInteger b = pos;
+            caVarint(p, n, &pos);
+            if (pos <= b) return -1;
+        } else if (w == 1) {
+            if (pos + 8 > n) return fields;
+            pos += 8;
+        } else if (w == 2) {
+            uint64_t L = caVarint(p, n, &pos);
+            if (L > (uint64_t)(n - pos)) return fields;
+            pos += (NSUInteger)L;
+        } else if (w == 5) {
+            if (pos + 4 > n) return fields;
+            pos += 4;
+        } else return -1;
+        fields++;
+    }
+    return fields;
+}
 
-static ssize_t my_write(int fd, const void *buf, size_t n) {
-    if (!gInHook) {
-        gInHook = 1;
-        char path[1024];
-        if (fcntl(fd, F_GETPATH, path) == 0 && path[0]) {
-            NSString *p = [NSString stringWithUTF8String:path];
-            if (p && [p.pathExtension.lowercaseString isEqualToString:@"ca"]) {
-                size_t hn = n < 96 ? n : 96;
-                logLine([NSString stringWithFormat:@"CAWRITE %@ n=%zu head=%@",
-                         p.lastPathComponent, n, hexBytes(buf, hn)]);
-                if (![gLastCaPath isEqualToString:p]) {
-                    gLastCaPath = p;
-                    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-                        scanForRollObjects(@"wr1");
-                        usleep(200000);
-                        scanForRollObjects(@"wr2");
-                    });
+static int caRunCount(const uint8_t *p, NSUInteger n) {
+    int runs = 0;
+    NSUInteger i = 0;
+    while (i < n) {
+        if (p[i] >= 0x20 && p[i] <= 0x7e) {
+            NSUInteger s = i;
+            while (i < n && p[i] >= 0x20 && p[i] <= 0x7e) i++;
+            if (i - s >= 6) runs++;
+        } else i++;
+    }
+    return runs;
+}
+
+static BOOL caCandidate(const uint8_t *p, NSUInteger n, int *outFields) {
+    int f = pbFields(p, n);
+    if (f < 16) return NO;
+    if (caRunCount(p, n) < 4) return NO;
+    if (outFields) *outFields = f;
+    return YES;
+}
+
+static void bruteCa(NSData *d) {
+    const uint8_t *p = d.bytes;
+    NSUInteger n = d.length;
+    NSUInteger N = MIN(n, (NSUInteger)256);
+    uint8_t *buf = (uint8_t *)malloc(N);
+    if (!buf) return;
+    int found = 0;
+    for (int off = 0; off <= 8; off++) {
+        if ((NSUInteger)off + 64 > N) break;
+        NSUInteger m = N - off;
+        for (int k = 0; k < 256; k++) {
+            for (NSUInteger i = 0; i < m; i++) buf[i] = p[off + i] ^ (uint8_t)k;
+            int f = 0;
+            if (caCandidate(buf, m, &f)) {
+                found++;
+                logLine([NSString stringWithFormat:@"CAX1 off=%d key=%02x fields=%d hex=%@",
+                         off, k, f, hexBytes(buf, MIN(m, (NSUInteger)64))]);
+            }
+        }
+    }
+    for (int off = 0; off <= 4; off++) {
+        if ((NSUInteger)off + 64 > N) break;
+        NSUInteger m = N - off;
+        for (int s = 0; s < 256; s++) {
+            for (NSUInteger i = 0; i < m; i++) buf[i] = (uint8_t)(p[off + i] + s);
+            int f = 0;
+            if (caCandidate(buf, m, &f)) {
+                found++;
+                logLine([NSString stringWithFormat:@"CAADD off=%d add=%d fields=%d hex=%@",
+                         off, s, f, hexBytes(buf, MIN(m, (NSUInteger)64))]);
+            }
+        }
+    }
+    for (int s = 0; s < 95; s++) {
+        for (NSUInteger i = 0; i < N; i++) {
+            uint8_t c = p[i];
+            if (c >= 0x20 && c <= 0x7e) buf[i] = (uint8_t)(0x20 + ((c - 0x20 + s) % 95));
+            else buf[i] = c;
+        }
+        int f = 0;
+        if (caCandidate(buf, N, &f)) {
+            found++;
+            logLine([NSString stringWithFormat:@"CACAE s=%d fields=%d hex=%@",
+                     s, f, hexBytes(buf, MIN(N, (NSUInteger)64))]);
+        }
+    }
+    for (int off = 0; off <= 4 && found < 12; off++) {
+        if ((NSUInteger)off + 64 > N) break;
+        NSUInteger m = N - off;
+        for (int k0 = 0; k0 < 256 && found < 12; k0++) {
+            for (int k1 = 0; k1 < 256 && found < 12; k1++) {
+                for (NSUInteger i = 0; i < m; i++) buf[i] = p[off + i] ^ (uint8_t)((i & 1) ? k1 : k0);
+                int f = 0;
+                if (caCandidate(buf, m, &f)) {
+                    found++;
+                    logLine([NSString stringWithFormat:@"CAX2 off=%d k0=%02x k1=%02x fields=%d hex=%@",
+                             off, k0, k1, f, hexBytes(buf, MIN(m, (NSUInteger)64))]);
                 }
             }
         }
-        gInHook = 0;
     }
-    return write(fd, buf, n);
+    logLine([NSString stringWithFormat:@"CABRUTE done found=%d", found]);
+    free(buf);
 }
 
-#pragma mark - .ca file scan
+#pragma mark - .ca watcher (100 ms polling)
+
+static void startCaWatcher(void) {
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        int lastCount = -1;
+        long long lastMtime = 0;
+        double lastBurst = 0;
+        while (1) {
+            usleep(100000);
+            @autoreleasepool {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+                NSArray *list = [fm contentsOfDirectoryAtPath:docs error:nil];
+                int count = 0;
+                long long newest = 0;
+                for (NSString *n in list) {
+                    if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
+                    count++;
+                    NSString *full = [docs stringByAppendingPathComponent:n];
+                    NSDictionary *at = [fm attributesOfItemAtPath:full error:nil];
+                    NSDate *mt = at[NSFileModificationDate];
+                    long long m = mt ? (long long)[mt timeIntervalSince1970] : 0;
+                    if (m > newest) newest = m;
+                }
+                if (count != lastCount || newest != lastMtime) {
+                    lastCount = count;
+                    lastMtime = newest;
+                    struct timeval tv;
+                    gettimeofday(&tv, NULL);
+                    double now = (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+                    if (gRollKlass && (now - lastBurst) > 1.5) {
+                        lastBurst = now;
+                        logLine([NSString stringWithFormat:@"CANEWFILE count=%d newest=%lld", count, newest]);
+                        burstScan(@"w");
+                    }
+                }
+            }
+        }
+    });
+}
+
+#pragma mark - MARK scan
 
 static void scanCaFiles(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -296,6 +432,33 @@ static void scanCaFiles(void) {
         NSDictionary *e = cas[i];
         logLine([NSString stringWithFormat:@"CANEW %@ size=%llu mtime=%lld",
                  e[@"name"], [e[@"size"] unsignedLongLongValue], [e[@"mtime"] longLongValue]]);
+    }
+    if (cas.count > 0) {
+        NSDictionary *e = cas.lastObject;
+        NSData *d = [NSData dataWithContentsOfFile:e[@"path"]];
+        const uint8_t *p = d.bytes;
+        NSUInteger n = d.length;
+        NSUInteger lim = MIN(n, (NSUInteger)2048);
+        for (NSUInteger off = 0; off < lim; off += 32) {
+            NSUInteger len = MIN((NSUInteger)32, lim - off);
+            logLine([NSString stringWithFormat:@"CAHEX %@ %lu %@",
+                     e[@"name"], (unsigned long)off, hexBytes(p + off, len)]);
+        }
+        logLine([NSString stringWithFormat:@"CAHEXDONE %@ total=%lu", e[@"name"], (unsigned long)n]);
+        NSMutableString *runs = [NSMutableString string];
+        NSUInteger j = 0, nr = 0;
+        while (j < n && nr < 40) {
+            if (p[j] >= 0x20 && p[j] <= 0x7e) {
+                NSUInteger s2 = j;
+                while (j < n && p[j] >= 0x20 && p[j] <= 0x7e) j++;
+                if (j - s2 >= 6) {
+                    NSString *t = [[NSString alloc] initWithBytes:p + s2 length:(j - s2) encoding:NSUTF8StringEncoding];
+                    if (t) { [runs appendFormat:@"[%lu+%lu]%@ | ", (unsigned long)s2, (unsigned long)(j - s2), t]; nr++; }
+                }
+            } else j++;
+        }
+        logLine([NSString stringWithFormat:@"CASTR %@ %@", e[@"name"], runs]);
+        bruteCa(d);
     }
     logLine(@"CA dump done");
     updateStat([NSString stringWithFormat:@"ca: %lu", (unsigned long)cas.count], UIColor.whiteColor);
@@ -388,9 +551,8 @@ static NSData *drainStream(NSInputStream *st) {
     return d;
 }
 
-static BOOL isImagePath(NSString *p) {
-    NSString *l = p.lowercaseString;
-    return [l hasSuffix:@".jpg"] || [l hasSuffix:@".png"] || [l hasSuffix:@".webp"];
+static BOOL isInterestingHost(NSString *h) {
+    return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
 }
 
 static BOOL isActionPath(NSString *p) {
@@ -437,7 +599,7 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
-    if (isImagePath(p)) return;
+    if (!isInterestingHost(h)) return;
     if (p.length > 80) p = [p substringToIndex:80];
     NSUInteger bl = body.length ?: req.HTTPBody.length;
     logLine([NSString stringWithFormat:@"REQ %@ %@%@ blen=%lu%@", req.HTTPMethod ?: @"?", h, p,
@@ -450,7 +612,7 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
 static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *e) {
     NSString *h = req.URL.host ?: @"";
     NSString *p = req.URL.path ?: @"";
-    if (isImagePath(p)) return;
+    if (!isInterestingHost(h)) return;
     if (p.length > 80) p = [p substringToIndex:80];
     NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
     logLine([NSString stringWithFormat:@"RESP %ld %@%@ len=%lu err=%ld", (long)code, h, p,
@@ -495,7 +657,6 @@ static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *
 @end
 
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
-static IMP o_ws1, o_ws2, o_ws3;
 
 static NSURLRequest *captureReq(NSURLRequest *req, NSData **outBody, BOOL *outStream) {
     NSData *body = req.HTTPBody;
@@ -561,18 +722,6 @@ static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResp
 static id h_url(id self, SEL _cmd, NSURL *url) {
     return ((id (*)(id, SEL, NSURL *))o_url)(self, _cmd, url);
 }
-static id h_ws1(id self, SEL _cmd, NSURL *url) {
-    logLine([NSString stringWithFormat:@"WS %@", url.absoluteString ?: @"?"]);
-    return ((id (*)(id, SEL, NSURL *))o_ws1)(self, _cmd, url);
-}
-static id h_ws2(id self, SEL _cmd, NSURL *url, NSArray *protos) {
-    logLine([NSString stringWithFormat:@"WS %@", url.absoluteString ?: @"?"]);
-    return ((id (*)(id, SEL, NSURL *, NSArray *))o_ws2)(self, _cmd, url, protos);
-}
-static id h_ws3(id self, SEL _cmd, NSURLRequest *req) {
-    logLine([NSString stringWithFormat:@"WS %@", req.URL.absoluteString ?: @"?"]);
-    return ((id (*)(id, SEL, NSURLRequest *))o_ws3)(self, _cmd, req);
-}
 
 static void swizzle(Class c, SEL sel, IMP repl, IMP *store) {
     Method m = class_getInstanceMethod(c, sel);
@@ -596,9 +745,6 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    swizzle(NSURLSession.class, NSSelectorFromString(@"webSocketTaskWithURL:"), (IMP)h_ws1, &o_ws1);
-    swizzle(NSURLSession.class, NSSelectorFromString(@"webSocketTaskWithURL:protocols:"), (IMP)h_ws2, &o_ws2);
-    swizzle(NSURLSession.class, NSSelectorFromString(@"webSocketTaskWithRequest:"), (IMP)h_ws3, &o_ws3);
     logLine(@"net hooks installed");
 }
 
@@ -744,6 +890,6 @@ __attribute__((constructor)) static void start(void) {
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(0, 0), ^{ scanCaFiles(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(0, 0), ^{ buildRegionCache(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(0, 0), ^{ startCaWatcher(); });
 }
