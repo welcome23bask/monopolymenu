@@ -131,6 +131,22 @@ static void setTrustPrefs(void) {
 
 #pragma mark - object scan
 
+static void dumpInstance(uintptr_t inst) {
+    uint8_t hdr[0x40];
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), inst + 0x60, 0x40, (vm_address_t)hdr, &got) != KERN_SUCCESS || got < 0x40) {
+        logLine([NSString stringWithFormat:@"inst=%p unreadable", (void *)inst]);
+        return;
+    }
+    NSMutableString *h = [NSMutableString string];
+    for (int i = 0; i < 0x40; i += 8) {
+        uintptr_t v;
+        memcpy(&v, hdr + i, 8);
+        [h appendFormat:@"%03x=%016lx ", 0x60 + i, (unsigned long)v];
+    }
+    logLine([NSString stringWithFormat:@"inst=%p %@", (void *)inst, h]);
+}
+
 static void scanForRollAction(void) {
     if (!gRollKlass || gScanning) return;
     gScanning = YES;
@@ -140,8 +156,7 @@ static void scanForRollAction(void) {
     if (!buf) { gScanning = NO; return; }
     vm_address_t addr = 0;
     vm_size_t size = 0;
-    int found = 0;
-    int checked = 0;
+    int found = 0, checked = 0, dumped = 0;
     while (1) {
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t ic = VM_REGION_BASIC_INFO_COUNT_64;
@@ -152,7 +167,7 @@ static void scanForRollAction(void) {
         if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) {
             vm_address_t a = addr;
             vm_size_t rem = size;
-            while (rem > 0 && found < 8) {
+            while (rem > 0) {
                 vm_size_t chunk = rem > CH ? CH : rem;
                 vm_size_t got = 0;
                 if (vm_read_overwrite(mach_task_self(), a, chunk, (vm_address_t)buf, &got) == KERN_SUCCESS && got >= 8) {
@@ -160,6 +175,10 @@ static void scanForRollAction(void) {
                         if (*(uintptr_t *)(buf + off) == (uintptr_t)klass) {
                             checked++;
                             uintptr_t inst = (uintptr_t)(a + off);
+                            if (dumped < 6) {
+                                dumpInstance(inst);
+                                dumped++;
+                            }
                             uintptr_t arrp = 0;
                             vm_size_t g2 = 0;
                             if (vm_read_overwrite(mach_task_self(), inst + 0x80, 8, (vm_address_t)&arrp, &g2) == KERN_SUCCESS && arrp) {
@@ -192,7 +211,7 @@ static void scanForRollAction(void) {
         addr += size;
     }
     free(buf);
-    if (found == 0) logLine([NSString stringWithFormat:@"scan done: no roll action (klass hits=%d)", checked]);
+    logLine([NSString stringWithFormat:@"scan done: found=%d klass hits=%d", found, checked]);
     gScanning = NO;
 }
 
