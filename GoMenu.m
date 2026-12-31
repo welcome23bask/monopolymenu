@@ -394,7 +394,7 @@ static void handleActionBody(NSData *body) {
         logLine([NSString stringWithFormat:@"ROLLHEX %@", hexOf(ctx, 700)]);
         dumpBodyInline(body, @"roll");
     } else {
-        logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]));
+        logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
     }
 }
 
