@@ -153,30 +153,29 @@ static void dumpBodyToFile(NSData *body, NSString *tag) {
     logLine([NSString stringWithFormat:@"DUMP %@ ok=%d err=%ld", path, ok, (long)(err ? err.code : 0)]);
 }
 
-static void logBodySummary(NSData *body) {
+// Print the action names found in a clientactionsequences body.
+static void logActionNames(NSData *body) {
     const uint8_t *b = body.bytes;
     NSUInteger n = body.length;
     NSUInteger i = 0;
-    int shown = 0, rollHits = 0;
+    int shown = 0;
     while (i < n) {
         if (b[i] >= 0x20 && b[i] < 0x7f) {
             NSUInteger s = i;
             while (i < n && b[i] >= 0x20 && b[i] < 0x7f) i++;
             NSUInteger len = i - s;
-            if (len >= 6) {
+            if (len >= 6 && len <= 64) {
                 NSString *str = [[NSString alloc] initWithBytes:b + s length:len encoding:NSUTF8StringEncoding];
-                if (!str) continue;
-                if (shown < 40) {
-                    shown++;
-                    logLine([NSString stringWithFormat:@"STR %lu %@", (unsigned long)s,
-                             str.length > 70 ? [str substringToIndex:70] : str]);
+                if (str && [str containsString:@"ClientAction"]) {
+                    if (shown < 30) {
+                        shown++;
+                        logLine([NSString stringWithFormat:@"ACT %lu %@", (unsigned long)s, str]);
+                    }
                 }
-                NSString *low = str.lowercaseString;
-                if ([low containsString:@"roll"] || [low containsString:@"dice"]) rollHits++;
             }
         } else i++;
     }
-    logLine([NSString stringWithFormat:@"bodystr shown=%d rollhits=%d (full in file)", shown, rollHits]);
+    logLine([NSString stringWithFormat:@"ACTCOUNT %d len=%lu", shown, (unsigned long)n]);
 }
 
 #pragma mark - integrity hooks
@@ -375,6 +374,22 @@ static BOOL isActionPath(NSString *p) {
     return [p containsString:@"clientactionsequences"] || [p containsString:@"roll"] || [p containsString:@"dice"];
 }
 
+static void handleActionBody(NSData *body) {
+    logActionNames(body);
+    NSData *needle = [@"RollClientActionV2" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange r = [body rangeOfData:needle options:0 range:NSMakeRange(0, body.length)];
+    if (r.location != NSNotFound) {
+        logLine([NSString stringWithFormat:@"ROLLFOUND off=%lu len=%lu", (unsigned long)r.location, (unsigned long)body.length]);
+        NSUInteger from = r.location > 64 ? r.location - 64 : 0;
+        NSUInteger to = MIN(body.length, r.location + r.length + 400);
+        NSData *ctx = [body subdataWithRange:NSMakeRange(from, to - from)];
+        logLine([NSString stringWithFormat:@"ROLLHEX %@", hexOf(ctx, 700)]);
+        dumpBodyToFile(body, @"roll");
+    } else {
+        logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
+    }
+}
+
 static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
     if (!req) return;
     NSString *h = req.URL.host ?: @"";
@@ -386,8 +401,7 @@ static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
     if (body.length) {
         if (isActionPath(p)) {
             if (body.length > 200) {
-                dumpBodyToFile(body, @"req");
-                logBodySummary(body);
+                handleActionBody(body);
             } else {
                 logLine([NSString stringWithFormat:@"REQHEX %@", hexOf(body, 240)]);
             }
