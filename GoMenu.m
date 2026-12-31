@@ -9,15 +9,30 @@
 #import <stdio.h>
 
 static NSMutableString *gLog;
+static NSFileHandle *gFH;
+
+static void logInit(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
+    [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
+    [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
+    gFH = [NSFileHandle fileHandleForWritingAtPath:p];
+}
 
 static void logLine(NSString *s) {
     if (!gLog) gLog = [NSMutableString new];
     [gLog appendFormat:@"%@\n", s];
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
-    NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    if (old.length > 14000) old = [old substringFromIndex:old.length - 14000];
-    [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (!gFH) return;
+    NSData *d = [[s stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    @synchronized (gFH) { [gFH writeData:d]; }
+}
+
+static void logBig(NSString *s) {
+    if (!gLog) gLog = [NSMutableString new];
+    [gLog appendString:s];
+    if (!gFH) return;
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    @synchronized (gFH) { [gFH writeData:d]; }
 }
 
 typedef void *Il2CppClass;
@@ -98,21 +113,16 @@ static NSString *hexOf(NSData *d, NSUInteger maxLen) {
     return s;
 }
 
-#pragma mark - full body dump to Documents
+#pragma mark - inline full body dump into the single log
 
 static int gDumpN;
 
-static void dumpBodyToFile(NSData *body, NSString *tag) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    gDumpN++;
-    NSString *name = [NSString stringWithFormat:@"%@_%d_%lu.txt", tag, gDumpN, (unsigned long)body.length];
-    NSString *path = [docs stringByAppendingPathComponent:name];
+static void dumpBodyInline(NSData *body, NSString *tag) {
     const uint8_t *b = body.bytes;
     size_t n = body.length;
-
+    gDumpN++;
     NSMutableString *out = [NSMutableString stringWithCapacity:n * 3 + 4096];
-    [out appendFormat:@"# %@ len=%zu\n", tag, n];
-    [out appendString:@"## STRINGS\n"];
+    [out appendFormat:@"\n===== BODY %@ #%d len=%zu =====\n## STRINGS\n", tag, gDumpN, n];
     size_t i = 0;
     while (i < n) {
         if (b[i] >= 0x20 && b[i] < 0x7f) {
@@ -147,10 +157,9 @@ static void dumpBodyToFile(NSData *body, NSString *tag) {
         if (hx) [out appendString:hx];
         free(hex);
     }
-
-    NSError *err = nil;
-    BOOL ok = [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
-    logLine([NSString stringWithFormat:@"DUMP %@ ok=%d err=%ld", path, ok, (long)(err ? err.code : 0)]);
+    [out appendString:@"===== END BODY =====\n"];
+    logBig(out);
+    logLine([NSString stringWithFormat:@"DUMPED #%d len=%zu", gDumpN, n]);
 }
 
 static void logActionNames(NSData *body) {
@@ -386,7 +395,7 @@ static void handleActionBody(NSData *body) {
     } else {
         logLine([NSString stringWithFormat:@"NOROLL len=%lu", (unsigned long)body.length]);
     }
-    dumpBodyToFile(body, @"req");
+    dumpBodyInline(body, @"req");
 }
 
 static void logReq(NSURLRequest *req, NSData *body, BOOL fromStream) {
@@ -462,7 +471,7 @@ static void logResp(NSURLRequest *req, NSURLResponse *resp, NSData *d, NSError *
 }
 @end
 
-static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url;
+static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
 
 static NSURLRequest *captureReq(NSURLRequest *req, NSData **outBody, BOOL *outStream) {
     NSData *body = req.HTTPBody;
@@ -506,6 +515,18 @@ static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
     logReq(req, body, st);
     return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, r2);
 }
+static id h_up_ch(id self, SEL _cmd, NSURLRequest *req, NSData *data, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
+    logReq(req, data, NO);
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        logResp(req, r, d, e);
+        if (ch) ch(d, r, e);
+    };
+    return ((id (*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))o_up_ch)(self, _cmd, req, data, wrap);
+}
+static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
+    logReq(req, data, NO);
+    return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
+}
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
     id d = del ? [MMDlg wrap:del] : del;
     return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, d, q);
@@ -536,6 +557,8 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithRequest:completionHandler:), (IMP)h_ch, &o_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithRequest:delegate:), (IMP)h_del, &o_del);
     swizzle(NSURLSession.class, @selector(dataTaskWithRequest:), (IMP)h_plain, &o_plain);
+    swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:completionHandler:), (IMP)h_up_ch, &o_up_ch);
+    swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:), (IMP)h_up, &o_up);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
@@ -603,7 +626,8 @@ static void buildOverlay(void) {
     @try {
         UIWindowScene *sc = activeScene();
         if (!sc) {
-            if (gTries++ < 60)
+            logLine([NSString stringWithFormat:@"overlay retry %d (no scene)", gTries]);
+            if (gTries++ < 120)
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ buildOverlay(); });
             return;
@@ -640,6 +664,8 @@ static void buildOverlay(void) {
 }
 
 __attribute__((constructor)) static void start(void) {
+    logInit();
+    logLine([NSString stringWithFormat:@"=== start %ld ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
