@@ -206,6 +206,7 @@ static void captureSeed(void *self) {
         long long s2 = 0;
         if (readMem(gBestRS + 0x18, &s2, 8) && s2 >= 0 && s2 < 100000000LL) st = s2;
     }
+    gRSState = st;
     int d1 = 0, d2 = 0;
     simulate(seed, st, &d1, &d2);
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu",
@@ -548,6 +549,8 @@ static void pollCa(void) {
                 logLine([NSString stringWithFormat:@"CHK pred=%d,%d real=%d,%d %@",
                          gNextA, gNextB, d1, d2,
                          (gNextA == d1 && gNextB == d2) ? @"MATCH" : @"MISS"]);
+                gSeen = 0;
+                gNextA = 0; gNextB = 0;
             }
         }
     } @catch (NSException *e) {
@@ -782,7 +785,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE60 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE61 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
