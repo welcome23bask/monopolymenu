@@ -45,7 +45,7 @@ static unsigned long long gLastK = 0;
 static int gLastFirst = 0;
 
 typedef struct { uint64_t addr; long long st; unsigned long long sd; long long it; } RSRec;
-static RSRec gRSList[48];
+static RSRec gRSList[64];
 static int gRSN = 0;
 
 static uint64_t gDecClass = 0;
@@ -369,8 +369,8 @@ static void cbFind(uint8_t *base, size_t len, uint64_t ra) {
         if (!readCStrAt(np, nm, sizeof(nm))) nm[0] = 0;
         char tmp[320];
         int nn = snprintf(tmp, sizeof(tmp),
-                          "DECOR2 st=%lld seed=%llu iter=%lld xor=%llu cls=%llx %s obj=%llx",
-                          s, sd, it, (unsigned long long)(sd ^ it), klass, nm, objBase);
+                          "DECOR2 st=%lld seed=%llu iter=%lld xor=%llu cls=%llx %s obj=%llx st=%llx",
+                          s, sd, it, (unsigned long long)(sd ^ it), klass, nm, objBase, sp);
         queueLine(tmp, nn);
         gDecClass = klass;
         gFindDone = 1;
@@ -457,7 +457,7 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
             if (st < 0 || st > 100000000LL) continue;
             int dup = 0;
             for (int k = 0; k < gRSN; k++) if (gRSList[k].addr == obj) dup = 1;
-            if (!dup && gRSN < 48) {
+            if (!dup && gRSN < 64) {
                 gRSList[gRSN].addr = obj;
                 gRSList[gRSN].st = st;
                 gRSList[gRSN].sd = sd;
@@ -494,6 +494,11 @@ static void refreshRS(void) {
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
     logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld n=%d", gRSState, gRSIter, gRSN]);
+    for (int i = 0; i < gRSN && i < 20; i++) {
+        if (gRSList[i].sd != gRSSeed) continue;
+        logLine([NSString stringWithFormat:@"RSL %llx st=%lld it=%lld",
+                 gRSList[i].addr, gRSList[i].st, gRSList[i].it]);
+    }
     refreshUI();
 }
 
@@ -873,7 +878,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE84 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE85 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
