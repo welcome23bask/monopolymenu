@@ -478,8 +478,12 @@ static void installHooks(void) {
     logLine([NSString stringWithFormat:@"HOOKED 188=%d 198=%d", gOrig188 ? 1 : 0, gOrig198 ? 1 : 0]);
 
     if (gDecClass) {
-        uint64_t want = gUFBase + 0x267a830ULL;
-        logLine([NSString stringWithFormat:@"DECHOOK want=%llx base=%llx", want, gUFBase]);
+        uint64_t realBase = 0;
+        if (isCodePtr(v188)) realBase = v188 - 0x2679110ULL;
+        if (!realBase) realBase = gUFBase;
+        uint64_t want = realBase + 0x267a830ULL;
+        logLine([NSString stringWithFormat:@"VTCHECK v188=%llx base=%llx want=%llx",
+                 v188, realBase, want]);
         for (uint64_t off = 0x100; off < 0x400; off += 8) {
             uint64_t v = 0;
             readMem(gDecClass + off, &v, 8);
@@ -491,7 +495,15 @@ static void installHooks(void) {
                 break;
             }
         }
-        if (!gDecNext) logLine(@"DECHOOK not found");
+        if (!gDecNext) {
+            for (uint64_t off = 0x100; off < 0x400; off += 8) {
+                uint64_t v = 0;
+                readMem(gDecClass + off, &v, 8);
+                if (isCodePtr(v))
+                    logLine([NSString stringWithFormat:@"DVT %llx %llx rva=%llx", off, v, v - realBase]);
+            }
+            logLine(@"DECHOOK not found");
+        }
     } else {
         logLine(@"DECCLASS none");
     }
@@ -817,7 +829,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE80 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE81 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
