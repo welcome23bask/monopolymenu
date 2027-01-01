@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: invert
+      - name: back
         run: |
           python3 - <<'EOF'
           MASK = 0xFFFFFFFF
@@ -27,19 +27,6 @@ jobs:
               x ^= (x << 26) & MASK
               return x & MASK
 
-          print("roundtrip:", inv_xs(xs(0x12345678)) == 0x12345678)
-
-          def step(Q, c, i):
-              i = (i + 1) & 15
-              t = Q[i] * M + c
-              c = (t >> 32) & MASK
-              x = ((t & MASK) + c) & MASK
-              if c > x:
-                  c = (c + 1) & MASK
-                  x = (x + 1) & MASK
-              Q[i] = (0xFFFFFFFE - x) & MASK
-              return c, i
-
           def inv_step(Q, c_after, i_after):
               i = (i_after - 1) & 15
               x_after = (0xFFFFFFFE - Q[i]) & MASK
@@ -60,48 +47,57 @@ jobs:
                   out.append((qprev, cprev, i))
               return out
 
+          def seeded(Q):
+              lo = inv_xs(Q[0])
+              hi = Q[15] ^ lo
+              seed = (hi << 32) | lo
+              Qv = [0] * 16
+              s = seed & MASK
+              for k in range(16):
+                  s = xs(s)
+                  Qv[k] = s
+              Qv[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
+              return (Qv == Q), seed
+
+          def step(Q, c, i):
+              i = (i + 1) & 15
+              t = Q[i] * M + c
+              c = (t >> 32) & MASK
+              x = ((t & MASK) + c) & MASK
+              if c > x:
+                  c = (c + 1) & MASK
+                  x = (x + 1) & MASK
+              Q[i] = (0xFFFFFFFE - x) & MASK
+              return c, i
+
+          def dice(v):
+              return 1 + ((v * 6) >> 32)
+
           QC = [0x7d55c062,0x479a6fd4,0x0f28515e,0xeaec6857,0x0597dc51,0x6a8bda23,
                 0xe4cc3020,0x4d30c13b,0x93c533f5,0xca842c0a,0x4e6245fd,0x5c5472d5,
                 0x193cec4e,0x845168d8,0x83f73355,0xed3014dc]
           cC, iC = 344956493, 9
 
           states = [(QC[:], cC, iC)]
-          ok = True
-          for n in range(74):
+          for n in range(2000):
               nxt = []
               for Q, c, i in states:
                   for qp, cp, ip in inv_step(Q, c, i):
                       Q2 = Q[:]
                       Q2[ip] = qp
                       nxt.append((Q2, cp, ip))
-              if len(nxt) > 64:
-                  nxt = nxt[:64]
-              states = nxt
-              if not states:
-                  ok = False
-                  print("dead end at step", n)
+              if not nxt:
+                  print("dead end at", n)
                   break
-          print("branches after 74:", len(states))
-
-          for Q, c, i in states[:8]:
-              lo = inv_xs(Q[0])
-              hi = Q[15] ^ lo
-              seed = (hi << 32) | lo
-              # verify
-              Qv = [0]*16
-              s = seed & MASK
-              for k in range(16):
-                  s = xs(s)
-                  Qv[k] = s
-              Qv[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
-              good = (Qv == Q)
-              print("cand seed=%016x lo=%08x hi=%08x seededQ_match=%s c=%d i=%d"
-                    % (seed, lo, hi, good, c, i))
-
-          print("=== fresh PRs ===")
-          for nm, q0, q15 in (("A", 0x7ab47409, 0x42d39c09), ("B", 0x8ecd2c83, 0x42d2eaa9)):
-              lo = inv_xs(q0)
-              hi = q15 ^ lo
-              print(nm, "seed=%016x lo=%08x hi=%08x" % ((hi << 32) | lo, lo, hi))
+              if len(nxt) > 8:
+                  nxt = nxt[:8]
+              states = nxt
+              for Q, c, i in states:
+                  ok, seed = seeded(Q)
+                  if ok:
+                      print("ORIGIN steps_back=%d seed=%016x c=%d i=%d" % (n + 1, seed, c, i))
+              if n % 20 == 0:
+                  Q0, c0, i0 = states[0]
+                  print("n=%d i=%d c=%d Q0=%08x Q15=%08x" % (n + 1, i0, c0, Q0[0], Q0[15]))
           print("DONE")
           EOF
