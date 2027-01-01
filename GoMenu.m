@@ -77,7 +77,7 @@ static void updateStat(NSString *t, UIColor *c) {
 }
 
 static void refreshUI(void) {
-    updateLabel(@"STATE57");
+    updateLabel(@"STATE58");
     updateStat([NSString stringWithFormat:@"%@", gInfo ?: @"-"], UIColor.whiteColor);
 }
 
@@ -270,6 +270,15 @@ static void cbCls(uint8_t *base, size_t len, uint64_t ra) {
     }
 }
 
+static void dumpVTable(uint64_t cp) {
+    for (int off = 0x160; off < 0x1e0; off += 8) {
+        uint64_t v = 0;
+        if (!readMem(cp + off, &v, 8)) break;
+        if (isCodePtr(v))
+            logLine([NSString stringWithFormat:@"VT %llx +%03x = %llx", cp, off, v]);
+    }
+}
+
 static void checkClass(uint64_t cp) {
     char nm[64]; nm[0] = 0;
     char ns[128]; ns[0] = 0;
@@ -279,20 +288,8 @@ static void checkClass(uint64_t cp) {
     BOOL okN = readCStrAt(np, nm, sizeof(nm));
     BOOL okS = readCStrAt(nsp, ns, sizeof(ns));
     logLine([NSString stringWithFormat:@"CLS %llx name=%s ns=%s ok=%d,%d", cp, nm, ns, okN, okS]);
-    if (okN && strcmp(nm, "PseudoRandom") == 0 && !gPRClass) gPRClass = cp;
-}
-
-static void dumpClass(uint64_t cp) {
-    uint8_t w[0x40];
-    if (!readMem(cp, w, sizeof(w))) return;
-    NSMutableString *h = [NSMutableString string];
-    for (int i = 0; i < 0x40; i++) [h appendFormat:@"%02x", w[i]];
-    logLine([NSString stringWithFormat:@"CLSWIN %llx %@", cp, h]);
-    for (int off = 0; off < 0x400; off += 8) {
-        uint64_t v = 0;
-        if (!readMem(cp + off, &v, 8)) break;
-        if (isCodePtr(v))
-            logLine([NSString stringWithFormat:@"CLSPTR %llx +%03x = %llx", cp, off, v]);
+    if (okN && okS && strcmp(nm, "PseudoRandom") == 0 && strncmp(ns, "PierPlay", 8) == 0 && !gPRClass) {
+        gPRClass = cp;
     }
 }
 
@@ -320,14 +317,15 @@ static void installHooks(void) {
     walkRegions(cbStr, NO);
     walkRegions(cbCls, NO);
     logLine([NSString stringWithFormat:@"CLSSCAN strs=%d cls=%d", gPRStrCnt, gClsCnt]);
-    for (int j = 0; j < gClsCnt; j++) {
-        checkClass(gCls[j]);
-        if (j < 3) dumpClass(gCls[j]);
-    }
+    for (int j = 0; j < gClsCnt; j++) checkClass(gCls[j]);
+
     if (gPRClass) {
         logLine([NSString stringWithFormat:@"PRCLASS %llx", gPRClass]);
+        dumpVTable(gPRClass);
         patchSlot(gPRClass + 0x188, "VT188");
         patchSlot(gPRClass + 0x198, "VT198");
+    } else {
+        logLine(@"PRCLASS none");
     }
 
     walkRegions(cbSlot, NO);
@@ -745,7 +743,7 @@ static void buildOverlay(void) {
         gWin.hidden = NO;
 
         gLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 240, 44)];
-        gLabel.text = @"STATE57";
+        gLabel.text = @"STATE58";
         gLabel.textColor = UIColor.greenColor;
         gLabel.font = [UIFont boldSystemFontOfSize:18];
         gLabel.textAlignment = NSTextAlignmentCenter;
@@ -787,7 +785,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE57 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE58 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
