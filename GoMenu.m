@@ -94,6 +94,69 @@ static NSString *hexOf(const uint8_t *b, size_t n) {
     return h;
 }
 
+#pragma mark - protobuf
+
+static BOOL readVarint(const uint8_t *b, NSUInteger n, NSUInteger *i, uint64_t *out) {
+    uint64_t v = 0; int shift = 0;
+    while (*i < n) {
+        uint8_t c = b[(*i)++];
+        v |= (uint64_t)(c & 0x7f) << shift;
+        if (!(c & 0x80)) { *out = v; return YES; }
+        shift += 7;
+        if (shift > 63) break;
+    }
+    return NO;
+}
+
+static BOOL scanDice(const uint8_t *b, NSUInteger n, int depth, int *d1, int *d2) {
+    if (depth > 10) return NO;
+    NSUInteger i = 0;
+    while (i < n) {
+        uint64_t key = 0;
+        if (!readVarint(b, n, &i, &key)) return NO;
+        uint32_t f = (uint32_t)(key >> 3), wt = (uint32_t)(key & 7);
+        if (f == 0) return NO;
+        if (wt == 0) {
+            uint64_t v = 0;
+            if (!readVarint(b, n, &i, &v)) return NO;
+        } else if (wt == 2) {
+            uint64_t len = 0;
+            if (!readVarint(b, n, &i, &len)) return NO;
+            if (len > n || i + len > n) return NO;
+            if (f == 152) {
+                NSUInteger j = i, end = i + (NSUInteger)len;
+                int vals[8]; int cnt = 0;
+                while (j < end) {
+                    uint64_t k2 = 0;
+                    if (!readVarint(b, end, &j, &k2)) break;
+                    uint32_t f2 = (uint32_t)(k2 >> 3), w2 = (uint32_t)(k2 & 7);
+                    if (w2 == 0) {
+                        uint64_t v2 = 0;
+                        if (!readVarint(b, end, &j, &v2)) break;
+                        if (f2 == 1 && cnt < 8) vals[cnt++] = (int)v2;
+                    } else if (w2 == 2) {
+                        uint64_t l2 = 0;
+                        if (!readVarint(b, end, &j, &l2)) break;
+                        j += (NSUInteger)l2;
+                    } else if (w2 == 5) { j += 4; }
+                    else if (w2 == 1) { j += 8; }
+                    else break;
+                }
+                if (cnt >= 2) { *d1 = vals[0]; *d2 = vals[1]; return YES; }
+            }
+            if (scanDice(b + i, (NSUInteger)len, depth + 1, d1, d2)) return YES;
+            i += (NSUInteger)len;
+        } else if (wt == 5) {
+            i += 4;
+        } else if (wt == 1) {
+            i += 8;
+        } else {
+            return NO;
+        }
+    }
+    return NO;
+}
+
 #pragma mark - CMWC
 
 static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx) {
@@ -360,6 +423,9 @@ static void pollCa(void) {
             int d1 = 0, d2 = 0;
             if (scanDice((const uint8_t *)dec.bytes + off, dn - (NSUInteger)off, 0, &d1, &d2)) {
                 logLine([NSString stringWithFormat:@"DICE %@ %d,%d", n, d1, d2]);
+                logLine([NSString stringWithFormat:@"CHK pred=%d,%d real=%d,%d %@",
+                         gNextA, gNextB, d1, d2,
+                         (gNextA == d1 && gNextB == d2) ? @"MATCH" : @"MISS"]);
             }
         }
     } @catch (NSException *e) {
@@ -594,7 +660,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE39 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE40 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
