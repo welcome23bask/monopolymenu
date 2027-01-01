@@ -5,59 +5,207 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: k80
+      - name: fsearch
         run: |
-          cat > s.c <<'EOF'
-          #include <stdio.h>
-          #include <stdint.h>
+          cat > fsearch.py <<'PY'
+          S = 18446744072600298928
+          M32 = 0xFFFFFFFF
 
-          #define MULT 0x1d0a0f6eU
+          PAIRS = [
+              (84, 203), (86, 160), (88, 113),
+              (90, 200), (92, 187), (94, 211), (96, 152), (98, 160),
+              (100, 46), (102, 54), (104, 187), (106, 65), (108, 211),
+              (110, 81), (112, 168), (114, 176), (116, 121),
+          ]
 
-          static const uint32_t Q80[16] = {
-              0xe17f5b70,0x837bfc82,0x0aad13fc,0x1369d926,0x4655b164,0x2feef33d,
-              0x852d3409,0x891d5403,0xba662b6f,0x41c8d48f,0x269e6610,0x0676cf0f,
-              0x4c53cae0,0x70773998,0xcecce4a0,0x47ab8599};
-          static const uint32_t Q78[16] = {
-              0xa757e276,0x81dcde0d,0x093dc24f,0x9eca2c1f,0xcba22f5f,0xd670350d,
-              0xcc5945a4,0xf8c54aa6,0xbf74ec4a,0xd0ab9d64,0x6e87aced,0xc63445ab,
-              0xeb03b293,0xf16c8743,0x54d255f4,0x735c3fdc};
+          def xs32(s):
+              s &= M32
+              s ^= (s << 13) & M32
+              s ^= (s >> 17)
+              s ^= (s << 5) & M32
+              return s & M32
 
-          static void run(uint64_t seed, int n, uint32_t *Q, uint32_t *cout, uint32_t *iout) {
-              uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
-              for (int k = 0; k < 16; k++) {
-                  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
-                  Q[k] = s;
-              }
-              Q[15] = (uint32_t)((seed >> 32) ^ (seed & 0xFFFFFFFFu));
-              uint32_t c = 362436, i = 15;
-              for (int k = 0; k < n; k++) {
-                  i = (i + 1) & 15;
-                  uint64_t t = (uint64_t)Q[i] * MULT + c;
-                  c = (uint32_t)(t >> 32);
-                  uint32_t x = (uint32_t)t + c;
-                  if (c > x) { c++; x++; }
-                  Q[i] = 0xFFFFFFFEu - x;
-              }
-              *cout = c; *iout = i;
-          }
+          def seed_q(seed):
+              s = seed & M32
+              Q = []
+              for _ in range(16):
+                  s = xs32(s)
+                  Q.append(s)
+              Q[15] = ((seed >> 32) ^ (seed & M32)) & M32
+              return Q
 
-          int main(void) {
-              uint64_t S = 18446744072600298928ULL;
-              uint32_t Q[16], c, i;
-              for (uint64_t k = 0; k < (1ULL << 24); k++) {
-                  uint64_t seed = S ^ k;
-                  run(seed, 80, Q, &c, &i);
-                  int ok = (c == 30705850 && i == 15);
-                  if (ok) { for (int j = 0; j < 16; j++) if (Q[j] != Q80[j]) { ok = 0; break; } }
-                  if (ok) printf("K80 k=%llu seed=%llu\n", (unsigned long long)k, (unsigned long long)seed);
-                  run(seed, 78, Q, &c, &i);
-                  ok = (c == 203073432 && i == 13);
-                  if (ok) { for (int j = 0; j < 16; j++) if (Q[j] != Q78[j]) { ok = 0; break; } }
-                  if (ok) printf("K78 k=%llu seed=%llu\n", (unsigned long long)k, (unsigned long long)seed);
-              }
-              printf("DONE\n");
-              return 0;
-          }
-          EOF
-          gcc -O2 -o s s.c
-          ./s
+          def cmwc_step(Q, c, idx):
+              i = (idx + 1) & 15
+              t = Q[i] * 0x1d0a0f6e + c
+              cn = (t >> 32) & M32
+              x = ((t & M32) + cn) & M32
+              if cn > x:
+                  cn = (cn + 1) & M32
+                  x = (x + 1) & M32
+              Q[i] = (0xFFFFFFFE - x) & M32
+              return cn, i
+
+          def cmwc_run(seed, steps):
+              Q = seed_q(seed)
+              c, idx = 362436, 15
+              for _ in range(max(0, steps)):
+                  c, idx = cmwc_step(Q, c, idx)
+              return Q, c, idx
+
+          def roll_from(seed, state):
+              Q, c, idx = cmwc_run(seed, state)
+              c, idx = cmwc_step(Q, c, idx)
+              v1 = Q[idx]
+              c, idx = cmwc_step(Q, c, idx)
+              v2 = Q[idx]
+              return 1 + ((v1 * 6) >> 32), 1 + ((v2 * 6) >> 32), v1, v2, Q, c, idx
+
+          HITS = []
+
+          def check(name, fn):
+              try:
+                  got = [fn(st) & 255 for st, _ in PAIRS]
+              except Exception:
+                  return
+              if got == [k for _, k in PAIRS]:
+                  HITS.append(name)
+                  print("HIT:", name)
+
+          print("== model check ==")
+          for st, k in PAIRS:
+              a, b, v1, v2, Q, c, idx = roll_from(S ^ k, st)
+              print("st=%d k=%d -> %d,%d" % (st, k, a, b))
+
+          print("== searching ==")
+
+          for a in range(256):
+              b = (PAIRS[0][1] - a * PAIRS[0][0]) & 255
+              check("affine256 a=%d b=%d" % (a, b),
+                    lambda st, a=a, b=b: (a * st + b) & 255)
+
+          for a in range(256):
+              for b in range(256):
+                  c0 = (PAIRS[0][1] - a * PAIRS[0][0] ** 2 - b * PAIRS[0][0]) & 255
+                  check("quad256 a=%d b=%d c=%d" % (a, b, c0),
+                        lambda st, a=a, b=b, c0=c0: (a * st * st + b * st + c0) & 255)
+
+          def gf2_affine(xs, ys, bits):
+              out = []
+              for ob in range(8):
+                  rows = [x | (1 << bits) | (((y >> ob) & 1) << (bits + 1))
+                          for x, y in zip(xs, ys)]
+                  nvars = bits + 1
+                  where = [-1] * nvars
+                  r = 0
+                  for col in range(nvars):
+                      sel = -1
+                      for i in range(r, len(rows)):
+                          if (rows[i] >> col) & 1:
+                              sel = i
+                              break
+                      if sel < 0:
+                          continue
+                      rows[r], rows[sel] = rows[sel], rows[r]
+                      for i in range(len(rows)):
+                          if i != r and ((rows[i] >> col) & 1):
+                              rows[i] ^= rows[r]
+                      where[col] = r
+                      r += 1
+                  for row in rows:
+                      if (row & ((1 << nvars) - 1)) == 0 and ((row >> (bits + 1)) & 1):
+                          return None
+                  sol = 0
+                  for col in range(nvars):
+                      if where[col] >= 0 and ((rows[where[col]] >> (bits + 1)) & 1):
+                          sol |= (1 << col)
+                  out.append(sol)
+              return out
+
+          for label, xf, bits in (("st", lambda s: s, 8), ("st16", lambda s: s, 16),
+                                  ("st//2", lambda s: s // 2, 8)):
+              sol = gf2_affine([xf(s) for s, _ in PAIRS], [k for _, k in PAIRS], bits)
+              if sol is not None:
+                  HITS.append("gf2 " + label)
+                  print("HIT: gf2 affine", label, [hex(v) for v in sol])
+
+          for rounds in range(1, 5):
+              for sh in range(0, 32, 8):
+                  def f(st, r=rounds, sh=sh):
+                      x = st & M32
+                      for _ in range(r):
+                          x = xs32(x)
+                      return (x >> sh) & 255
+                  check("xs32^%d(st)>>%d" % (rounds, sh), f)
+
+                  def g(st, r=rounds, sh=sh):
+                      x = (st // 2) & M32
+                      for _ in range(r):
+                          x = xs32(x)
+                      return (x >> sh) & 255
+                  check("xs32^%d(st//2)>>%d" % (rounds, sh), g)
+
+          for s0 in (S & M32, (S >> 32) & M32, 0):
+              for sh in range(0, 32, 8):
+                  def f(st, s0=s0, sh=sh):
+                      x = s0
+                      for _ in range(st):
+                          x = xs32(x)
+                      return (x >> sh) & 255
+                  check("xs32^st(%x)>>%d" % (s0, sh), f)
+
+          for sname, sfn in (("st", lambda s: s), ("st-2", lambda s: s - 2),
+                             ("st//2", lambda s: s // 2)):
+              for qi in range(16):
+                  for sh in range(0, 32, 8):
+                      def f(st, fn=sfn, qi=qi, sh=sh):
+                          Q, c, idx = cmwc_run(S, fn(st))
+                          return (Q[qi] >> sh) & 255
+                      check("cmwc(S,%s).Q[%d]>>%d" % (sname, qi, sh), f)
+
+          for (A, C) in ((1664525, 1013904223), (1103515245, 12345),
+                         (214013, 2531011), (22695477, 1), (134775813, 1),
+                         (69069, 0), (48271, 0)):
+              for s0 in (0, S & M32, (S >> 32) & M32):
+                  for sh in range(0, 32, 8):
+                      def f(st, A=A, C=C, s0=s0, sh=sh):
+                          x = s0
+                          for _ in range(st):
+                              x = (A * x + C) & M32
+                          return (x >> sh) & 255
+                      check("lcg(%d,%d,%x)^st>>%d" % (A, C, s0, sh), f)
+
+          for m in (0x9E3779B1, 0x85EBCA6B, 0xC2B2AE35, 0x27D4EB2F, 0x165667B1,
+                    0x1D0A0F6E, 0x5BD1E995, 0x45D9F3B, 0x119DE1F3, 0x41C64E6D):
+              for sh in range(0, 32, 8):
+                  check("(st*%x)>>%d" % (m, sh),
+                        lambda st, m=m, sh=sh: ((st * m) >> sh) & 255)
+
+          for name, fn in (("(S^st)&255", lambda st: (S ^ st) & 255),
+                           ("(S+st)&255", lambda st: (S + st) & 255),
+                           ("(S-st)&255", lambda st: (S - st) & 255),
+                           ("((S&M32)*st)&255", lambda st: ((S & M32) * st) & 255),
+                           ("((S>>32)^st)&255", lambda st: ((S >> 32) ^ st) & 255)):
+              check(name, fn)
+
+          print("== prev-roll bytes ==")
+          for i in range(len(PAIRS) - 1):
+              st, k = PAIRS[i]
+              st2, k2 = PAIRS[i + 1]
+              a, b, v1, v2, Q, c, idx = roll_from(S ^ k, st)
+              hits = []
+              for nm, val in (("v1", v1), ("v2", v2), ("c", c)):
+                  for sh in range(4):
+                      if ((val >> (8 * sh)) & 255) == k2:
+                          hits.append("%s>>%d" % (nm, 8 * sh))
+              for qi, qv in enumerate(Q):
+                  for sh in range(4):
+                      if ((qv >> (8 * sh)) & 255) == k2:
+                          hits.append("Q[%d]>>%d" % (qi, 8 * sh))
+              print("st %d k=%d -> next k=%d : %s" % (st, k, k2, hits if hits else "none"))
+
+          print("== summary ==")
+          print("pairs:", len(PAIRS), "hits:", len(HITS))
+          for h in HITS:
+              print("  -", h)
+          PY
+          python3 fsearch.py
