@@ -18,21 +18,15 @@ static time_t gT0;
 static NSMutableDictionary *gWatched;
 static int gRollCount;
 static int gLastGo = -1;
-static volatile int gScanBusy = 0;
 static BOOL gLoadedScan = NO;
 static NSString *gInfo;
-static int gNextA = 0, gNextB = 0;
-static int gPredA = 0, gPredB = 0;
-static uint64_t gRS = 0;
-static long long gSt = 0;
-static unsigned long long gSd = 0;
-static long long gIt = 0;
-static uint64_t gKlass = 0;
-static uint64_t gOrigNext = 0;
-static volatile int gHookCalls = 0;
-static uint32_t gSeenQ[16];
-static int gSeenCnt = 0;
-static uint32_t gSeenC = 0, gSeenI = 0;
+
+static uint64_t gCode1[8]; static int gCode1Cnt;
+static uint64_t gCode2[8]; static int gCode2Cnt;
+static uint64_t gSlot[8]; static int gSlotCnt;
+static uint64_t gOrig[8];
+static volatile int gHookCalls[8];
+static volatile int gHooked = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -79,9 +73,7 @@ static void updateStat(NSString *t, UIColor *c) {
 }
 
 static void refreshUI(void) {
-    NSString *n = (gNextA > 0 && gNextB > 0) ?
-        [NSString stringWithFormat:@"%d,%d", gNextA, gNextB] : @"?";
-    updateLabel([NSString stringWithFormat:@"NEXT: %@  (#%d)", n, gRollCount + 1]);
+    updateLabel(@"HOOK");
     updateStat([NSString stringWithFormat:@"%@", gInfo ?: @"-"], UIColor.whiteColor);
 }
 
@@ -98,116 +90,51 @@ static BOOL readMem(uint64_t addr, void *buf, size_t len) {
 }
 
 static BOOL writeMem(uint64_t addr, void *buf, size_t len) {
-    vm_address_t page = (vm_address_t)(addr & ~(uint64_t)(4095));
+    vm_address_t page = (vm_address_t)(addr & ~(uint64_t)4095);
     vm_size_t sz = ((addr + len + 4095) & ~(uint64_t)4095) - page;
     vm_protect(mach_task_self(), page, sz, NO, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     kern_return_t kr = vm_write(mach_task_self(), (vm_address_t)addr, (vm_address_t)buf, (mach_msg_type_number_t)len);
     return kr == KERN_SUCCESS;
 }
 
-static NSString *hexOf(const uint8_t *b, size_t n) {
-    NSMutableString *h = [NSMutableString stringWithCapacity:n * 2];
-    for (size_t i = 0; i < n; i++) [h appendFormat:@"%02x", b[i]];
-    return h;
+#pragma mark - hooks
+
+static void hookLog(int n, void *self) {
+    int c0 = gHookCalls[n];
+    if (c0 >= 4) return;
+    gHookCalls[n] = c0 + 1;
+    uint64_t qptr = 0;
+    uint32_t c = 0, i = 0, cnt = 0;
+    readMem((uint64_t)self + 0x20, &qptr, 8);
+    readMem((uint64_t)self + 0x28, &c, 4);
+    readMem((uint64_t)self + 0x2c, &i, 4);
+    readMem((uint64_t)self + 0x30, &cnt, 4);
+    uint32_t Q[16];
+    memset(Q, 0, sizeof(Q));
+    if (qptr >= 0x100000000ULL) readMem(qptr + 0x20, Q, sizeof(Q));
+    NSMutableString *s = [NSMutableString string];
+    for (int k = 0; k < 16; k++) [s appendFormat:@"%08x ", Q[k]];
+    logLine([NSString stringWithFormat:@"HOOK%d #%d self=%llx c=%u i=%u cnt=%u Q=%s",
+             n, c0, (uint64_t)self, c, i, cnt, s.UTF8String]);
 }
 
-#pragma mark - protobuf
-
-static BOOL readVarint(const uint8_t *b, NSUInteger n, NSUInteger *i, uint64_t *out) {
-    uint64_t v = 0; int shift = 0;
-    while (*i < n) {
-        uint8_t c = b[(*i)++];
-        v |= (uint64_t)(c & 0x7f) << shift;
-        if (!(c & 0x80)) { *out = v; return YES; }
-        shift += 7;
-        if (shift > 63) break;
-    }
-    return NO;
+#define DEF_HOOK(N) \
+static uint32_t hook##N(void *self) { \
+    hookLog(N, self); \
+    uint32_t (*orig)(void *) = (uint32_t (*)(void *))gOrig[N]; \
+    if (!orig) return 0; \
+    return orig(self); \
 }
 
-static BOOL scanDice(const uint8_t *b, NSUInteger n, int depth, int *d1, int *d2) {
-    if (depth > 10) return NO;
-    NSUInteger i = 0;
-    while (i < n) {
-        uint64_t key = 0;
-        if (!readVarint(b, n, &i, &key)) return NO;
-        uint32_t f = (uint32_t)(key >> 3), wt = (uint32_t)(key & 7);
-        if (f == 0) return NO;
-        if (wt == 0) {
-            uint64_t v = 0;
-            if (!readVarint(b, n, &i, &v)) return NO;
-        } else if (wt == 2) {
-            uint64_t len = 0;
-            if (!readVarint(b, n, &i, &len)) return NO;
-            if (len > n || i + len > n) return NO;
-            if (f == 152) {
-                NSUInteger j = i, end = i + (NSUInteger)len;
-                int vals[8]; int cnt = 0;
-                while (j < end) {
-                    uint64_t k2 = 0;
-                    if (!readVarint(b, end, &j, &k2)) break;
-                    uint32_t f2 = (uint32_t)(k2 >> 3), w2 = (uint32_t)(k2 & 7);
-                    if (w2 == 0) {
-                        uint64_t v2 = 0;
-                        if (!readVarint(b, end, &j, &v2)) break;
-                        if (f2 == 1 && cnt < 8) vals[cnt++] = (int)v2;
-                    } else if (w2 == 2) {
-                        uint64_t l2 = 0;
-                        if (!readVarint(b, end, &j, &l2)) break;
-                        j += (NSUInteger)l2;
-                    } else if (w2 == 5) { j += 4; }
-                    else if (w2 == 1) { j += 8; }
-                    else break;
-                }
-                if (cnt >= 2) { *d1 = vals[0]; *d2 = vals[1]; return YES; }
-            }
-            if (scanDice(b + i, (NSUInteger)len, depth + 1, d1, d2)) return YES;
-            i += (NSUInteger)len;
-        } else if (wt == 5) {
-            i += 4;
-        } else if (wt == 1) {
-            i += 8;
-        } else {
-            return NO;
-        }
-    }
-    return NO;
-}
+DEF_HOOK(0) DEF_HOOK(1) DEF_HOOK(2) DEF_HOOK(3)
+DEF_HOOK(4) DEF_HOOK(5) DEF_HOOK(6) DEF_HOOK(7)
 
-#pragma mark - hook
-
-static uint32_t hookNext(void *self) {
-    if (gHookCalls < 6) {
-        uint64_t qptr = 0;
-        uint32_t c = 0, i = 0, cnt = 0;
-        readMem((uint64_t)self + 0x20, &qptr, 8);
-        readMem((uint64_t)self + 0x28, &c, 4);
-        readMem((uint64_t)self + 0x2c, &i, 4);
-        readMem((uint64_t)self + 0x30, &cnt, 4);
-        uint32_t Q[16];
-        memset(Q, 0, sizeof(Q));
-        if (qptr >= 0x100000000ULL) readMem(qptr + 0x20, Q, sizeof(Q));
-        NSMutableString *s = [NSMutableString string];
-        for (int k = 0; k < 16; k++) [s appendFormat:@"%08x ", Q[k]];
-        logLine([NSString stringWithFormat:@"HOOK #%d self=%llx c=%u i=%u cnt=%u Q=%s",
-                 gHookCalls, (uint64_t)self, c, i, cnt, s.UTF8String]);
-        if (gHookCalls == 0) {
-            memcpy(gSeenQ, Q, sizeof(Q));
-            gSeenCnt = (int)cnt; gSeenC = c; gSeenI = i;
-        }
-        gHookCalls++;
-    }
-    uint32_t (*orig)(void *) = (uint32_t (*)(void *))gOrigNext;
-    return orig(self);
-}
+static void *gHookFns[8] = {(void *)hook0,(void *)hook1,(void *)hook2,(void *)hook3,
+                            (void *)hook4,(void *)hook5,(void *)hook6,(void *)hook7};
 
 #pragma mark - scan
 
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
-static uint64_t gPRStr[8];
-static int gPRStrCnt;
-static uint64_t gCls[16];
-static int gClsCnt;
 static unsigned long long gPassBytes;
 
 static void walkRegions(RegCB cb, BOOL writableOnly) {
@@ -239,76 +166,57 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
     gPassBytes = scanned;
 }
 
-static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
-    const char *nd = "PseudoRandom";
-    size_t nl = 12;
-    for (size_t i = 0; i + nl < len; i++) {
-        if (base[i] != 'P') continue;
-        if (memcmp(base + i, nd, nl) != 0) continue;
-        if (base[i + nl] != 0) continue;
-        if (gPRStrCnt >= 8) continue;
-        uint64_t a = ra + i;
-        int dup = 0;
-        for (int j = 0; j < gPRStrCnt; j++) if (gPRStr[j] == a) dup = 1;
-        if (dup) continue;
-        gPRStr[gPRStrCnt++] = a;
-    }
-}
-
-static void cbCls(uint8_t *base, size_t len, uint64_t ra) {
-    for (size_t off = 0; off + 8 <= len; off += 8) {
-        uint64_t v;
-        memcpy(&v, base + off, 8);
-        if (v < 0x10000ULL) continue;
-        for (int j = 0; j < gPRStrCnt; j++) {
-            if (v != gPRStr[j]) continue;
-            if (gClsCnt >= 16) continue;
-            uint64_t cp = ra + off - 0x10;
-            int dup = 0;
-            for (int k = 0; k < gClsCnt; k++) if (gCls[k] == cp) dup = 1;
-            if (dup) continue;
-            gCls[gClsCnt++] = cp;
+static void cbCode(uint8_t *base, size_t len, uint64_t ra) {
+    static const uint8_t p1[8] = {0xCB,0xED,0x81,0x52,0x4B,0xA1,0xA3,0x72};
+    static const uint8_t p2[8] = {0xCC,0xED,0x81,0x52,0x4C,0xA1,0xA3,0x72};
+    for (size_t i = 0; i + 8 < len; i++) {
+        if (base[i] == 0xCB && memcmp(base + i, p1, 8) == 0) {
+            if (gCode1Cnt < 8) { gCode1[gCode1Cnt++] = ra + i; logLine([NSString stringWithFormat:@"CODE1 %llx", ra + i]); }
+        } else if (base[i] == 0xCC && memcmp(base + i, p2, 8) == 0) {
+            if (gCode2Cnt < 8) { gCode2[gCode2Cnt++] = ra + i; logLine([NSString stringWithFormat:@"CODE2 %llx", ra + i]); }
         }
     }
 }
 
-static void installHook(void) {
-    if (gOrigNext) return;
-    gPRStrCnt = 0; gClsCnt = 0;
-    walkRegions(cbStr, NO);
-    walkRegions(cbCls, NO);
-    logLine([NSString stringWithFormat:@"CLSSCAN strs=%d cls=%d", gPRStrCnt, gClsCnt]);
-    for (int j = 0; j < gClsCnt; j++) {
-        uint64_t fn = 0;
-        if (!readMem(gCls[j] + 0x188, &fn, 8)) continue;
-        logLine([NSString stringWithFormat:@"VT cls=%llx slot188=%llx", gCls[j], fn]);
-        if (fn < 0x100000000ULL) continue;
-        uint64_t probe = 0;
-        if (!readMem(fn, &probe, 8)) continue;
-        gKlass = gCls[j];
-        gOrigNext = fn;
-        uint64_t ours = (uint64_t)(uintptr_t)&hookNext;
-        BOOL ok = writeMem(gKlass + 0x188, &ours, 8);
-        logLine([NSString stringWithFormat:@"HOOKINSTALL cls=%llx orig=%llx ours=%llx ok=%d",
-                 gKlass, gOrigNext, ours, ok]);
-        return;
+static void cbSlot(uint8_t *base, size_t len, uint64_t ra) {
+    for (size_t off = 0; off + 8 <= len; off += 8) {
+        uint64_t v;
+        memcpy(&v, base + off, 8);
+        if (v < 0x100000000ULL) continue;
+        int hit = -1;
+        for (int j = 0; j < gCode1Cnt && hit < 0; j++)
+            if (v >= gCode1[j] - 0x100 && v <= gCode1[j] + 0x20) hit = 0;
+        for (int j = 0; j < gCode2Cnt && hit < 0; j++)
+            if (v >= gCode2[j] - 0x100 && v <= gCode2[j] + 0x20) hit = 0;
+        if (hit != 0) continue;
+        if (gSlotCnt >= 8) return;
+        gSlot[gSlotCnt++] = ra + off;
+        logLine([NSString stringWithFormat:@"SLOT #%d loc=%llx val=%llx", gSlotCnt - 1, ra + off, v]);
     }
-    logLine(@"HOOKINSTALL failed");
 }
 
-static void scanRS(void) {
-    if (gScanBusy) { logLine(@"SCAN skipped busy"); return; }
-    gScanBusy = 1;
-    @try {
-        gInfo = @"scan";
-        refreshUI();
-        installHook();
-        logLine([NSString stringWithFormat:@"SCAN done hook=%d", gOrigNext ? 1 : 0]);
-        refreshUI();
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"SCAN exc %@", e.reason]);
+static void installHooks(void) {
+    if (gHooked) return;
+    gCode1Cnt = 0; gCode2Cnt = 0; gSlotCnt = 0;
+    walkRegions(cbCode, NO);
+    logLine([NSString stringWithFormat:@"CODESCAN c1=%d c2=%d", gCode1Cnt, gCode2Cnt]);
+    walkRegions(cbSlot, NO);
+    logLine([NSString stringWithFormat:@"SLOTSCAN slots=%d", gSlotCnt]);
+    for (int j = 0; j < gSlotCnt && j < 8; j++) {
+        uint64_t cur = 0;
+        if (!readMem(gSlot[j], &cur, 8)) continue;
+        gOrig[j] = cur;
+        uint64_t ours = (uint64_t)(uintptr_t)gHookFns[j];
+        BOOL ok = writeMem(gSlot[j], &ours, 8);
+        logLine([NSString stringWithFormat:@"PATCH #%d loc=%llx orig=%llx ok=%d", j, gSlot[j], cur, ok]);
     }
-    gScanBusy = 0;
+    gHooked = 1;
+}
+
+static void scanAll(void) {
+    installHooks();
+    gInfo = @"done";
+    refreshUI();
 }
 
 #pragma mark - pref watcher
@@ -331,61 +239,14 @@ static void pollDefaults(void) {
             gRollCount += (int)(cur - gLastGo);
             gLastGo = (int)cur;
             logLine([NSString stringWithFormat:@"ROLLCOUNT %d", gRollCount]);
-            refreshUI();
         } else if (cur < gLastGo) gLastGo = (int)cur;
         if (!gLoadedScan && [[d[@"Is_Game_Fully_Loaded"] description] isEqualToString:@"1"]) {
             gLoadedScan = YES;
-            logLine(@"LOADED -> hook");
-            dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanRS(); });
+            logLine(@"LOADED -> hooks");
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanAll(); });
         }
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"PREF exc %@", e.reason]);
-    }
-}
-
-#pragma mark - .ca watcher
-
-static void pollCa(void) {
-    @try {
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        NSArray *list = [fm contentsOfDirectoryAtPath:docs error:nil];
-        static NSMutableSet *seen;
-        if (!seen) seen = [NSMutableSet new];
-        for (NSString *n in list) {
-            if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
-            if ([seen containsObject:n]) continue;
-            [seen addObject:n];
-            NSString *full = [docs stringByAppendingPathComponent:n];
-            NSData *d = [NSData dataWithContentsOfFile:full];
-            if (!d.length) continue;
-            const uint8_t *b = d.bytes;
-            NSUInteger dn = d.length;
-            if (dn < 45) continue;
-            int off = -1; int k = -1;
-            for (int o = 3; o <= 6 && k < 0; o++) {
-                for (int kk = 0; kk < 256; kk++) {
-                    if ((b[o] ^ kk) != 0x0a) continue;
-                    if ((b[o+1] ^ kk) != 0x20) continue;
-                    int ok = 1;
-                    for (int i = 0; i < 32; i++) {
-                        uint8_t ch = b[o+2+i] ^ kk;
-                        if (!((ch>='0'&&ch<='9')||(ch>='a'&&ch<='f'))) { ok = 0; break; }
-                    }
-                    if (ok) { off = o; k = kk; break; }
-                }
-            }
-            if (k < 0) continue;
-            NSMutableData *dec = [NSMutableData dataWithLength:dn];
-            uint8_t *p = dec.mutableBytes;
-            for (NSUInteger i = 0; i < dn; i++) p[i] = (uint8_t)(b[i] ^ k);
-            int d1 = 0, d2 = 0;
-            if (scanDice((const uint8_t *)dec.bytes + off, dn - (NSUInteger)off, 0, &d1, &d2)) {
-                logLine([NSString stringWithFormat:@"DICE %@ %d,%d", n, d1, d2]);
-            }
-        }
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"CA exc %@", e.reason]);
     }
 }
 
@@ -396,7 +257,6 @@ static void startWatcher(void) {
             usleep(200000);
             @autoreleasepool {
                 pollDefaults();
-                pollCa();
                 if ((tick % 10) == 0) refreshUI();
                 tick++;
             }
@@ -530,7 +390,7 @@ static void installNetHooks(void) {
 }
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN tapped");
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanRS(); });
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanAll(); });
 }
 @end
 static MMBtn *gBtn;
@@ -616,7 +476,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE54 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE55 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
