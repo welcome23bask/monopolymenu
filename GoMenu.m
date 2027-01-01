@@ -37,6 +37,14 @@ static int gNextA = 0, gNextB = 0;
 static uint64_t gSeenSelf[16]; static int gSeenN = 0;
 static long long gLastCapMs = 0;
 
+/* STATE75 probe telemetry */
+static int gCaCount = 0;
+static int gCapCount = 0;
+static long long gLastNewMs = 0;
+static int gLastA = 0, gLastB = 0;
+static unsigned long long gLastK = 0;
+static int gLastFirst = 0;
+
 static long long nowMs(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -71,6 +79,7 @@ static void logLine(NSString *s) {
 
 static UILabel *gLabel;
 static UILabel *gStat;
+static UILabel *gLast;
 static UIWindow *gWin;
 
 static void updateLabel(NSString *t) {
@@ -89,8 +98,16 @@ static void updateStat(NSString *t, UIColor *c) {
 static void refreshUI(void) {
     NSString *n = (gNextA > 0 && gNextB > 0) ?
         [NSString stringWithFormat:@"%d,%d", gNextA, gNextB] : @"?";
-    updateLabel([NSString stringWithFormat:@"NEXT: %@", n]);
-    updateStat([NSString stringWithFormat:@"st%lld %@", gRSState, gInfo ?: @"-"], UIColor.whiteColor);
+    NSString *st = [NSString stringWithFormat:@"st%lld cap=%d ca=%d %@",
+                    gRSState, gCapCount, gCaCount, gInfo ?: @"-"];
+    NSString *lt = gCapCount ?
+        [NSString stringWithFormat:@"LAST %d,%d k=%llu ca=%d %@",
+         gLastA, gLastB, gLastK, gCaCount, gLastFirst ? @"FIRST" : @"-"] : @"LAST -";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gLabel) gLabel.text = [@"NEXT: " stringByAppendingString:n];
+        if (gStat) { gStat.text = st; gStat.textColor = UIColor.whiteColor; }
+        if (gLast) gLast.text = lt;
+    });
 }
 
 static BOOL readMem(uint64_t addr, void *buf, size_t len) {
@@ -225,12 +242,15 @@ static void captureSeed(void *self) {
 
     long long t = nowMs();
     int first = (t - gLastCapMs) > 2000;
+    long long gap = gLastNewMs ? (t - gLastNewMs) : -1;
     gLastCapMs = t;
+    gLastNewMs = t;
+    gCapCount++;
 
     char tmp[512];
-    int n = snprintf(tmp, sizeof(tmp), "NEWPR seed=%llu k=%llu st=%lld first=%d",
-                     (unsigned long long)seed,
-                     (unsigned long long)(seed ^ gRSSeed), gRSState, first);
+    int n = snprintf(tmp, sizeof(tmp), "NEWPR #%d seed=%llu k=%llu ca=%d gap=%lld st=%lld first=%d",
+                     gCapCount, (unsigned long long)seed,
+                     (unsigned long long)(seed ^ gRSSeed), gCaCount, gap, gRSState, first);
     queueLine(tmp, n);
 
     int d1 = 0, d2 = 0;
@@ -238,10 +258,9 @@ static void captureSeed(void *self) {
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld", d1, d2, gRSState);
     queueLine(tmp, n);
 
-    if (first) {
-        gNextA = d1; gNextB = d2;
-        refreshUI();
-    }
+    gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed; gLastFirst = first;
+    if (first) { gNextA = d1; gNextB = d2; }
+    refreshUI();
 }
 
 static uint32_t hook188(void *self) {
@@ -395,6 +414,7 @@ static void refreshRS(void) {
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
     logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld", gRSState, gRSIter]);
+    refreshUI();
 }
 
 static void installHooks(void) {
@@ -450,7 +470,7 @@ static void pollDefaults(void) {
         else if (cur > gLastGo) {
             gRollCount += (int)(cur - gLastGo);
             gLastGo = (int)cur;
-            logLine([NSString stringWithFormat:@"ROLLCOUNT %d", gRollCount]);
+            logLine([NSString stringWithFormat:@"ROLLCOUNT %d (tap)", gRollCount]);
         } else if (cur < gLastGo) gLastGo = (int)cur;
         if (!gLoadedScan && [[d[@"Is_Game_Fully_Loaded"] description] isEqualToString:@"1"]) {
             gLoadedScan = YES;
@@ -535,6 +555,8 @@ static void pollCa(void) {
             if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
             if ([seen containsObject:n]) continue;
             [seen addObject:n];
+            gCaCount++;
+            logLine([NSString stringWithFormat:@"CA#%d %@", gCaCount, n]);
             NSString *full = [docs stringByAppendingPathComponent:n];
             NSData *d = [NSData dataWithContentsOfFile:full];
             if (!d.length) continue;
@@ -688,7 +710,7 @@ static void buildOverlay(void) {
         gWin = [[MMWindow alloc] initWithWindowScene:sc];
         gWin.windowLevel = UIWindowLevelAlert + 102;
         gWin.backgroundColor = UIColor.clearColor;
-        gWin.frame = CGRectMake(0, H - 258, 320, 132);
+        gWin.frame = CGRectMake(0, H - 302, 320, 176);
         gWin.rootViewController = [UIViewController new];
         gWin.hidden = NO;
 
@@ -708,6 +730,14 @@ static void buildOverlay(void) {
         gStat.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
         [gWin.rootViewController.view addSubview:gStat];
 
+        gLast = [[UILabel alloc] initWithFrame:CGRectMake(0, 88, 320, 44)];
+        gLast.text = @"LAST -";
+        gLast.textColor = UIColor.greenColor;
+        gLast.font = [UIFont boldSystemFontOfSize:13];
+        gLast.textAlignment = NSTextAlignmentCenter;
+        gLast.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+        [gWin.rootViewController.view addSubview:gLast];
+
         gBtn = [MMBtn new];
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.frame = CGRectMake(240, 0, 80, 44);
@@ -718,7 +748,7 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:b];
 
         UIButton *s = [UIButton buttonWithType:UIButtonTypeSystem];
-        s.frame = CGRectMake(0, 88, 140, 44);
+        s.frame = CGRectMake(0, 132, 140, 44);
         [s setTitle:@"SCAN" forState:UIControlStateNormal];
         [s setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         s.titleLabel.font = [UIFont boldSystemFontOfSize:16];
@@ -734,7 +764,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE74 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE75 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
