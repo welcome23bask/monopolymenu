@@ -5,91 +5,132 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: step3
+
+      - name: ipa
         run: |
-          cat > step3.py <<'PY'
-          MBIG = 2147483647
-          MSEED = 161803398
+          curl -sL -o app.ipa https://github.com/welcome23bask/monopolymenu/releases/download/go-98/final.ipa
+          ls -la app.ipa
+          unzip -q -o app.ipa -d app
+          BIN=$(find app -name UnityFramework -type f | head -1)
+          META=$(find app -name global-metadata.dat | head -1)
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          echo "META=$META" >> "$GITHUB_ENV"
+          ls -la "$BIN" "$META"
 
-          HEXES = [
-              "7820820c01000000000000000000000000000000000000003800000000000000000000007cafdd583b0947367e367758a1a9397353ecdd2788359638d9ee29212e448c16a942ae2fff863275c6d5c53581669555ea2c075a11f5c13e680a7669",
-              "7820820c01000000000000000000000000000000000000003800000000000000000000002032b62ff725d24b582d8852d2fc3d6fcba9506cf4c1686b708b7f4c21f987549aacda214119251fb71c4344fd84b75d6bd6cc19b41543580408a663",
-              "7820820c01000000000000000000000000000000000000003800000000000000000000006962cd2dc668b77350b3fb6b48be137df424f00fa9f0ad69e01b8e5d2cc1c66b0ec3775b72f78a5986117b64af8d75448919726c9b97f0256373bc46",
-          ]
-          STS = [84, 86, 88]
-          KS = [203, 160, 113]
+      - name: dumper
+        run: |
+          URL=$(curl -s https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['assets'][0]['browser_download_url'])")
+          echo "URL=$URL"
+          curl -sL -o dumper.zip "$URL"
+          unzip -q -o dumper.zip -d dumper
+          ls dumper
+          dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out || true
+          ls -la out || true
 
-          def i32(x):
-              x &= 0xFFFFFFFF
-              return x - 0x100000000 if x & 0x80000000 else x
+      - name: classes
+        run: |
+          D=$(find out -name dump.cs | head -1)
+          echo "dump.cs=$D"
+          ls -la "$D"
+          grep -n "class CappedRandomStateDecorator" -A 60 "$D" | head -90 || true
+          echo "-----"
+          grep -n "Iteration" "$D" | head -40 || true
+          echo "-----"
+          grep -n "class RandomState" -A 40 "$D" | head -60 || true
+          echo "-----"
+          grep -n "class PseudoRandom" -A 40 "$D" | head -60 || true
 
-          def parse(hexs):
-              b = bytes.fromhex(hexs)
-              for i in range(len(b) - 8):
-                  if int.from_bytes(b[i:i + 8], "little") == 56:
-                      d = b[i + 8:i + 8 + 64]
-                      return [int.from_bytes(d[j:j + 4], "little") for j in range(0, len(d) - 3, 4)]
-              return []
+      - name: disasm
+        run: |
+          pip install capstone --quiet
+          python3 - <<'PY'
+          import os, glob, struct
+          import capstone
 
-          def build(mj0):
-              mj0 = i32(mj0)
-              sa = [0] * 56
-              sa[55] = mj0
-              mj = mj0
-              mk = 1
-              for i in range(1, 55):
-                  ii = (21 * i) % 55
-                  sa[ii] = mk
-                  mk = i32(mj - mk)
-                  if mk < 0:
-                      mk = i32(mk + MBIG)
-                  mj = sa[ii]
-              for _ in range(1, 5):
-                  for i in range(1, 56):
-                      sa[i] = i32(sa[i] - sa[1 + (i + 30) % 55])
-                      if sa[i] < 0:
-                          sa[i] = i32(sa[i] + MBIG)
-              return sa
+          BIN = os.environ.get("BIN")
+          D = glob.glob("out/**/dump.cs", recursive=True)
+          if not D:
+              print("no dump.cs"); raise SystemExit
+          txt = open(D[0], encoding="utf-8", errors="ignore").read()
 
-          ARRS = [parse(h) for h in HEXES]
+          def methods(name):
+              i = txt.find("class " + name)
+              if i < 0: return []
+              seg = txt[i:i+30000]
+              cut = seg.find("\n\t// Namespace:")
+              if cut > 0: seg = seg[:cut]
+              import re
+              return re.findall(r"// RVA: (0x[0-9A-Fa-f]+)[^\n]*\n\s*([^\n{]+)", seg)
 
-          def match(arr, sa):
-              return all(arr[i] == sa[i] for i in range(1, 16))
+          d = open(BIN, "rb").read()
+          magic = struct.unpack_from("<I", d, 0)[0]
+          base = 0
+          if magic == 0xCAFEBABE:
+              n = struct.unpack_from(">I", d, 4)[0]
+              for i in range(n):
+                  ct, cs, fo, sz, al = struct.unpack_from(">IIIII", d, 8 + i*20)
+                  if ct == 0x0100000C:
+                      base = fo; break
+              magic = struct.unpack_from("<I", d, base)[0]
+          segs = []
+          if magic == 0xFEEDFACF:
+              ncmds = struct.unpack_from("<I", d, base + 16)[0]
+              p = base + 32
+              for _ in range(ncmds):
+                  cmd, cmdsz = struct.unpack_from("<II", d, p)
+                  if cmd == 0x19:
+                      nm = d[p+8:p+24].split(b"\0")[0].decode()
+                      vm, vs, fo, fs = struct.unpack_from("<QQQQ", d, p+24)
+                      segs.append((nm, vm, vs, fo, fs))
+                  p += cmdsz
+          def off(rva):
+              for nm, vm, vs, fo, fs in segs:
+                  if vm <= rva < vm + vs: return fo + (rva - vm)
+              va = rva + 0x100000000
+              for nm, vm, vs, fo, fs in segs:
+                  if vm <= va < vm + vs: return fo + (va - vm)
+              return None
 
-          A = 118263393
-          B = 439251347
-          print("== linear mj = A*st + B (mod 2^32) ==")
-          for st in STS:
-              mj = i32((A * st + B) & 0xFFFFFFFF)
-              sa = build(mj)
-              ok = match(ARRS[STS.index(st)], sa)
-              print("  st=%d mj=%d (%#x) match=%s" % (st, mj, mj & 0xFFFFFFFF, ok))
+          md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
 
-          print("== also test neighbours ==")
-          for st in STS:
-              base = (A * st + B) & 0xFFFFFFFF
-              for d in (-2, -1, 0, 1, 2):
-                  mj = i32((base + d) & 0xFFFFFFFF)
-                  if match(ARRS[STS.index(st)], build(mj)):
-                      print("  st=%d offset=%d mj=%d MATCH" % (st, d, mj))
+          for nm in ("CappedRandomStateDecorator", "RandomState"):
+              ms = methods(nm)
+              print("###", nm, "methods:", len(ms))
+              for rva, sig in ms[:20]:
+                  print("   ", rva, sig.strip()[:100])
 
-          print("== draws ==")
-          for st in STS:
-              mj = i32((A * st + B) & 0xFFFFFFFF)
-              sa = build(mj)
-              x, p = 0, 21
-              vals = []
-              for _ in range(8):
-                  x += 1
-                  if x >= 56: x = 1
-                  p += 1
-                  if p >= 56: p = 1
-                  r = sa[x] - sa[p]
-                  if r == MBIG: r -= 1
-                  if r < 0: r += MBIG
-                  sa[x] = r
-                  vals.append(r)
-              print("  st=%d k=%d draws=%s bytes=%s" % (st, KS[STS.index(st)], vals, [v & 0xFF for v in vals]))
+          ms = methods("CappedRandomStateDecorator")
+          ctor = [r for r, s in ms if ".ctor" in s]
+          print("ctor rvas:", ctor)
+          for r in ctor[:2]:
+              a = int(r, 16)
+              o = off(a)
+              print("\n--- ctor", hex(a), "---")
+              if o is None:
+                  print("  no offset"); continue
+              for ins in md.disasm(d[o:o+0x120], a):
+                  print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
+
+          # find BL callers of the ctor
+          for r in ctor[:2]:
+              tgt = int(r, 16)
+              hits = []
+              for nm, vm, vs, fo, fs in segs:
+                  if nm != "__TEXT": continue
+                  blob = d[fo:fo+fs]
+                  for i in range(0, len(blob)-4, 4):
+                      w = struct.unpack_from("<I", blob, i)[0]
+                      if (w & 0xFC000000) != 0x94000000: continue
+                      imm = w & 0x03FFFFFF
+                      if imm & 0x02000000: imm -= 0x04000000
+                      if vm + i + imm*4 == tgt:
+                          hits.append(vm + i)
+              print("\n### callers of", hex(tgt), ":", len(hits))
+              for h in hits[:6]:
+                  o = off(h - 0x40)
+                  print("--- around", hex(h), "---")
+                  if o is None: continue
+                  for ins in md.disasm(d[o:o+0xA0], h - 0x40):
+                      print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
           print("DONE")
           PY
-          python3 step3.py
