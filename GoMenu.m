@@ -25,7 +25,7 @@ static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
 
-static char gQ[8][512];
+static char gQ[16][512];
 static volatile int gQH = 0, gQT = 0;
 
 static uint64_t gBestRS = 0;
@@ -37,13 +37,16 @@ static int gNextA = 0, gNextB = 0;
 static uint64_t gSeenSelf[16]; static int gSeenN = 0;
 static long long gLastCapMs = 0;
 
-/* STATE75 probe telemetry */
 static int gCaCount = 0;
 static int gCapCount = 0;
 static long long gLastNewMs = 0;
 static int gLastA = 0, gLastB = 0;
 static unsigned long long gLastK = 0;
 static int gLastFirst = 0;
+
+typedef struct { uint64_t addr; long long st; unsigned long long sd; long long it; } RSRec;
+static RSRec gRSList[48];
+static int gRSN = 0;
 
 static long long nowMs(void) {
     struct timeval tv;
@@ -211,7 +214,7 @@ static void simulate(uint64_t seed, long long state, int *a, int *b) {
 
 static void queueLine(const char *s, int len) {
     if (len > 500) len = 500;
-    int next = (gQT + 1) & 7;
+    int next = (gQT + 1) & 15;
     if (next == gQH) return;
     memcpy(gQ[gQT], s, len);
     gQ[gQT][len] = 0;
@@ -258,6 +261,16 @@ static void captureSeed(void *self) {
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld", d1, d2, gRSState);
     queueLine(tmp, n);
 
+    {
+        uint8_t hb[0x40];
+        if (readMem(a, hb, sizeof(hb))) {
+            NSMutableString *h = [NSMutableString stringWithCapacity:130];
+            for (int q = 0; q < 0x40; q++) [h appendFormat:@"%02x", hb[q]];
+            n = snprintf(tmp, sizeof(tmp), "PRHEX %llx %s", (unsigned long long)a, h.UTF8String);
+            queueLine(tmp, n);
+        }
+    }
+
     gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed; gLastFirst = first;
     if (first) { gNextA = d1; gNextB = d2; }
     refreshUI();
@@ -280,7 +293,7 @@ static uint32_t hook198(void *self, int a, int b) {
 static void flushBufs(void) {
     while (gQH != gQT) {
         int h = gQH;
-        gQH = (gQH + 1) & 7;
+        gQH = (gQH + 1) & 15;
         logLine([NSString stringWithUTF8String:gQ[h]]);
     }
 }
@@ -388,9 +401,34 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
             if (!readMem(obj + 0x18, &st, 8)) continue;
             if (!readMem(obj + 0x20, &sd, 8)) continue;
             if (!readMem(obj + 0x28, &it, 8)) continue;
-            if (sd != gRSSeed) continue;
             if (st < 0 || st > 100000000LL) continue;
-            if (st > gBestSt) { gBestSt = st; gBestRS = obj; gRSState = st; gRSIter = it; }
+            int dup = 0;
+            for (int k = 0; k < gRSN; k++) if (gRSList[k].addr == obj) dup = 1;
+            if (!dup && gRSN < 48) {
+                gRSList[gRSN].addr = obj;
+                gRSList[gRSN].st = st;
+                gRSList[gRSN].sd = sd;
+                gRSList[gRSN].it = it;
+                gRSN++;
+            }
+            if (sd == gRSSeed && st > gBestSt) {
+                gBestSt = st; gBestRS = obj; gRSState = st; gRSIter = it;
+            }
+        }
+    }
+}
+
+static void logRSList(void) {
+    for (int i = 0; i < gRSN; i++) {
+        logLine([NSString stringWithFormat:@"RS[%d] %llx st=%lld seed=%llu iter=%lld",
+                 i, gRSList[i].addr, gRSList[i].st, gRSList[i].sd, gRSList[i].it]);
+    }
+    if (gBestRS) {
+        uint8_t buf[0x60];
+        if (readMem(gBestRS, buf, sizeof(buf))) {
+            NSMutableString *h = [NSMutableString stringWithCapacity:192];
+            for (int i = 0; i < 0x60; i++) [h appendFormat:@"%02x", buf[i]];
+            logLine([NSString stringWithFormat:@"RSHEX %llx %@", gBestRS, h]);
         }
     }
 }
@@ -410,10 +448,11 @@ static void checkClass(uint64_t cp) {
 }
 
 static void refreshRS(void) {
-    gU16Cnt = 0; gBestRS = 0; gBestSt = -1;
+    gU16Cnt = 0; gBestRS = 0; gBestSt = -1; gRSN = 0;
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
-    logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld", gRSState, gRSIter]);
+    logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld n=%d", gRSState, gRSIter, gRSN]);
+    logRSList();
     refreshUI();
 }
 
@@ -544,6 +583,22 @@ static BOOL scanDice(const uint8_t *b, NSUInteger n, int depth, int *d1, int *d2
     return NO;
 }
 
+static void scanGS(const uint8_t *b, NSUInteger n, int key) {
+    const char *pat = "DICE_ROLL";
+    size_t pl = 9;
+    for (NSUInteger i = 0; i + pl < n; i++) {
+        if ((uint8_t)(b[i] ^ key) != 'D') continue;
+        int ok = 1;
+        for (size_t j = 0; j < pl; j++) if ((uint8_t)(b[i + j] ^ key) != (uint8_t)pat[j]) { ok = 0; break; }
+        if (!ok) continue;
+        NSUInteger len = n - i; if (len > 72) len = 72;
+        NSMutableString *h = [NSMutableString stringWithCapacity:len * 2];
+        for (NSUInteger j = 0; j < len; j++) [h appendFormat:@"%02x", (uint8_t)(b[i + j] ^ key)];
+        logLine([NSString stringWithFormat:@"GSDICE k=%d @%lu %@", key, (unsigned long)i, h]);
+        return;
+    }
+}
+
 static void pollCa(void) {
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -562,6 +617,7 @@ static void pollCa(void) {
             if (!d.length) continue;
             const uint8_t *b = d.bytes;
             NSUInteger dn = d.length;
+            scanGS(b, dn, 0x45);
             if (dn < 45) continue;
             int off = -1; int k = -1;
             for (int o = 3; o <= 6 && k < 0; o++) {
@@ -577,6 +633,7 @@ static void pollCa(void) {
                 }
             }
             if (k < 0) continue;
+            if (k != 0x45) scanGS(b, dn, k);
             NSMutableData *dec = [NSMutableData dataWithLength:dn];
             uint8_t *p = dec.mutableBytes;
             for (NSUInteger i = 0; i < dn; i++) p[i] = (uint8_t)(b[i] ^ k);
@@ -764,7 +821,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE75 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE76 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
