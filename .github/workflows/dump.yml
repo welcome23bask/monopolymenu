@@ -5,59 +5,59 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: verify
+      - name: k80
         run: |
-          python3 - <<'EOF'
-          MASK = 0xFFFFFFFF
-          M = 0x1d0a0f6e
+          cat > s.c <<'EOF'
+          #include <stdio.h>
+          #include <stdint.h>
 
-          def xs(s):
-              s ^= (s << 13) & MASK
-              s ^= (s >> 17)
-              s ^= (s << 5) & MASK
-              return s & MASK
+          #define MULT 0x1d0a0f6eU
 
-          def step(Q, c, i):
-              i = (i + 1) & 15
-              t = Q[i] * M + c
-              c = (t >> 32) & MASK
-              x = ((t & MASK) + c) & MASK
-              if c > x:
-                  c = (c + 1) & MASK
-                  x = (x + 1) & MASK
-              Q[i] = (0xFFFFFFFE - x) & MASK
-              return c, i
+          static const uint32_t Q80[16] = {
+              0xe17f5b70,0x837bfc82,0x0aad13fc,0x1369d926,0x4655b164,0x2feef33d,
+              0x852d3409,0x891d5403,0xba662b6f,0x41c8d48f,0x269e6610,0x0676cf0f,
+              0x4c53cae0,0x70773998,0xcecce4a0,0x47ab8599};
+          static const uint32_t Q78[16] = {
+              0xa757e276,0x81dcde0d,0x093dc24f,0x9eca2c1f,0xcba22f5f,0xd670350d,
+              0xcc5945a4,0xf8c54aa6,0xbf74ec4a,0xd0ab9d64,0x6e87aced,0xc63445ab,
+              0xeb03b293,0xf16c8743,0x54d255f4,0x735c3fdc};
 
-          def run(seed, n):
-              Q = [0] * 16
-              s = seed & MASK
-              for k in range(16):
-                  s = xs(s)
-                  Q[k] = s
-              Q[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
-              c, i = 362436, 15
-              out = []
-              for k in range(n):
-                  c, i = step(Q, c, i)
-                  out.append(1 + ((Q[i] * 6) >> 32))
-              return out, Q, c, i
+          static void run(uint64_t seed, int n, uint32_t *Q, uint32_t *cout, uint32_t *iout) {
+              uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
+              for (int k = 0; k < 16; k++) {
+                  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                  Q[k] = s;
+              }
+              Q[15] = (uint32_t)((seed >> 32) ^ (seed & 0xFFFFFFFFu));
+              uint32_t c = 362436, i = 15;
+              for (int k = 0; k < n; k++) {
+                  i = (i + 1) & 15;
+                  uint64_t t = (uint64_t)Q[i] * MULT + c;
+                  c = (uint32_t)(t >> 32);
+                  uint32_t x = (uint32_t)t + c;
+                  if (c > x) { c++; x++; }
+                  Q[i] = 0xFFFFFFFEu - x;
+              }
+              *cout = c; *iout = i;
+          }
 
-          S = 18446744072600298928
-
-          for nm, k, state, want in (
-              ("roll1", 136, 74, [4, 3]),
-              ("roll2", 14, 76, [6, 6]),
-          ):
-              seed = S ^ k
-              d, Q, c, i = run(seed, state + 2)
-              print("%s k=%d seed=%d state=%d dice=%s want=%s match=%s"
-                    % (nm, k, seed, state, d[state:state+2], want, d[state:state+2] == want))
-              print("   c=%d i=%d" % (c, i))
-
-          # what k would the earlier state-72 rolls need?
-          for k in (136, 14):
-              d, _, _, _ = run(S ^ k, 76)
-              print("k=%d d[72:76]=%s" % (k, d[72:76]))
-
-          print("DONE")
+          int main(void) {
+              uint64_t S = 18446744072600298928ULL;
+              uint32_t Q[16], c, i;
+              for (uint64_t k = 0; k < (1ULL << 24); k++) {
+                  uint64_t seed = S ^ k;
+                  run(seed, 80, Q, &c, &i);
+                  int ok = (c == 30705850 && i == 15);
+                  if (ok) { for (int j = 0; j < 16; j++) if (Q[j] != Q80[j]) { ok = 0; break; } }
+                  if (ok) printf("K80 k=%llu seed=%llu\n", (unsigned long long)k, (unsigned long long)seed);
+                  run(seed, 78, Q, &c, &i);
+                  ok = (c == 203073432 && i == 13);
+                  if (ok) { for (int j = 0; j < 16; j++) if (Q[j] != Q78[j]) { ok = 0; break; } }
+                  if (ok) printf("K78 k=%llu seed=%llu\n", (unsigned long long)k, (unsigned long long)seed);
+              }
+              printf("DONE\n");
+              return 0;
+          }
           EOF
+          gcc -O2 -o s s.c
+          ./s
