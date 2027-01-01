@@ -23,7 +23,7 @@ jobs:
           dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out 2>&1 | tail -3 || true
           ls -la dumper/dump.cs
 
-      - name: func
+      - name: func2
         run: |
           pip install capstone --quiet
           python3 - <<'PY'
@@ -64,13 +64,13 @@ jobs:
               return None
           md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
 
-          # find the method whose RVA is the largest <= 0x511f280
+          target = 0x5721174
           best = None
           for m in re.finditer(r"// RVA: (0x[0-9A-Fa-f]+)[^\n]*\n\s*([^\n{]+)", txt):
               r = int(m.group(1), 16)
-              if r <= 0x511f280 and (best is None or r > best[0]):
+              if r <= target and (best is None or r > best[0]):
                   best = (r, m.group(2).strip())
-          print("enclosing method:", hex(best[0]), best[1][:120])
+          print("enclosing method:", hex(best[0]), best[1][:140])
 
           idx = txt.find(best[1][:40])
           seg = txt[max(0, idx-4000):idx]
