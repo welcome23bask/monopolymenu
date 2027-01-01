@@ -5,61 +5,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: search
+      - name: get ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download clean -p '*.ipa' -D .
+      - name: unpack
         run: |
+          mkdir -p work
+          cd work
+          unzip -q ../*.ipa
+          cd ..
+      - name: disasm
+        run: |
+          python3 -m pip install --quiet --break-system-packages capstone || python3 -m pip install --quiet --user capstone
           python3 - <<'EOF'
-          MASK = 0xFFFFFFFF
-          S = 18446744072600298928
-          I = 1
-          WANT = [6,2, 1,5, 4,5, 2,6, 2,6, 4,1]
-          def xs(s):
-              s ^= (s << 13) & MASK
-              s ^= (s >> 17)
-              s ^= (s << 5) & MASK
-              return s & MASK
-          def build(seed, mode):
-              Q = [0]*16
-              s = seed & MASK
-              for i in range(16):
-                  s = xs(s)
-                  Q[i] = s
-              if mode == 0:
-                  Q[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
-              elif mode == 1:
-                  pass
-              elif mode == 2:
-                  Q[0] = ((seed >> 32) & MASK) ^ (seed & MASK)
-              return [Q, 362436, 15]
-          def cmwc(st):
-              Q, c, i = st
-              i = (i + 1) & 15
-              t = Q[i] * 0x1d0a0f6e + c
-              c = (t >> 32) & MASK
-              x = (t & MASK) + c
-              if c > x:
-                  c += 1
-                  x += 1
-              x &= MASK
-              c &= MASK
-              Q[i] = (0xFFFFFFFE - x) & MASK
-              return Q[i], [Q, c, i]
-          seeds = {
-              "S": S, "S^I": S ^ I, "S+I": S + I, "S-I": S - I,
-              "S^60": S ^ 60, "S^72": S ^ 72, "S+60": S + 60, "S+72": S + 72,
-              "S^I^60": S ^ I ^ 60, "S^I^72": S ^ I ^ 72,
-              "hi": (S >> 32), "lo": (S & MASK), "hi^lo": (S >> 32) ^ (S & MASK),
-              "S^1^2": S ^ 3, "I": I,
-          }
-          for name, seed in seeds.items():
-              for mode in (0, 1, 2):
-                  st = build(seed, mode)
-                  vals = []
-                  for k in range(400):
-                      v, st = cmwc(st)
-                      vals.append(v)
-                  dice = [1 + ((v * 6) >> 32) for v in vals]
-                  for start in range(len(dice) - 12):
-                      if dice[start:start+12] == WANT:
-                          print("MATCH", name, hex(seed), "mode", mode, "start", start)
+          import glob
+          import capstone
+          path = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")[0]
+          data = open(path, "rb").read()
+          md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+          for name, rva in [("CappedCtor", 0x267a544), ("DecorCtor", 0x267b414)]:
+              print("=" * 25, name, hex(rva))
+              for ins in md.disasm(data[rva:rva + 300], rva):
+                  print("%x  %s %s" % (ins.address, ins.mnemonic, ins.op_str))
+                  if ins.mnemonic in ("ret", "retab"):
+                      break
           print("DONE")
           EOF
