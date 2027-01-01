@@ -11,7 +11,7 @@ jobs:
           MASK = 0xFFFFFFFF
           S = 18446744072600298928
           I = 1
-          WANT = [4,5,4,3,6,6,5,2]
+          WANT = [4,5,4,3]
 
           def xs32(s):
               s ^= (s << 13) & MASK
@@ -19,13 +19,18 @@ jobs:
               s ^= (s << 5) & MASK
               return s & MASK
 
-          def gen(seed, n, c0=362436, i0=15):
+          def gen(seed, n, iters=16, q15=0, c0=362436, i0=15, mode=0):
               Q = [0]*16
               s = seed & MASK
-              for k in range(16):
+              for k in range(iters):
                   s = xs32(s)
                   Q[k] = s
-              Q[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
+              hi = (seed >> 32) & MASK
+              lo = seed & MASK
+              if q15 == 0:
+                  Q[15] = hi ^ lo
+              elif q15 == 1:
+                  Q[15] ^= (hi ^ lo)
               c = c0
               i = i0
               out = []
@@ -38,38 +43,52 @@ jobs:
                       c = (c + 1) & MASK
                       x = (x + 1) & MASK
                   Q[i] = (0xFFFFFFFE - x) & MASK
-                  out.append(1 + ((Q[i] * 6) >> 32))
+                  v = Q[i]
+                  if mode == 0:
+                      out.append(1 + ((v * 6) >> 32))
+                  elif mode == 1:
+                      out.append((v % 6) + 1)
+                  else:
+                      out.append(1 + (v >> 29))
               return out
 
           seeds = {
-              "S": S,
               "S^1": S ^ 1,
-              "S^2": S ^ 2,
+              "S": S,
               "S+1": S + 1,
               "S-1": S - 1,
               "hi^lo": (S >> 32) ^ (S & MASK),
               "lo": S & MASK,
               "hi": (S >> 32) & MASK,
-              "S^0x9E3779B9": S ^ 0x9E3779B9,
-              "S^0x5DEECE66D": S ^ 0x5DEECE66D,
           }
 
-          print("=== d[72:80] == WANT ===")
+          print("=== exact index checks ===")
+          hits = 0
           for nm, sd in seeds.items():
-              for c0, i0 in ((362436, 15), (362436, 0), (0, 15), (0, 0)):
-                  d = gen(sd, 200, c0, i0)
-                  if d[72:80] == WANT:
-                      print("HIT72", nm, hex(sd), c0, i0)
-          print("hits done")
+              for iters in (15, 16):
+                  for q15 in (0, 1, 2):
+                      for i0 in (15, 0):
+                          for mode in (0, 1, 2):
+                              d = gen(sd, 120, iters, q15, 362436, i0, mode)
+                              if d[72:76] == WANT:
+                                  print("HIT72", nm, iters, q15, i0, mode)
+                                  hits += 1
+                              if d[74:78] == WANT:
+                                  print("HIT74", nm, iters, q15, i0, mode)
+                                  hits += 1
+          print("hits", hits)
 
-          print("=== search WANT in first 300k ===")
+          print("=== anywhere in first 2000 ===")
           for nm, sd in seeds.items():
-              d = gen(sd, 300000)
-              for st in range(len(d) - 8):
-                  if d[st:st+8] == WANT:
-                      print("FOUND", nm, hex(sd), st)
-
-          print("=== d[70:90] for S^1 ===")
-          print(gen(S ^ 1, 100)[70:90])
+              for iters in (15, 16):
+                  for q15 in (0, 1, 2):
+                      for i0 in (15, 0):
+                          for mode in (0, 1, 2):
+                              d = gen(sd, 2000, iters, q15, 362436, i0, mode)
+                              for st in range(len(d) - 4):
+                                  if d[st:st+4] == WANT:
+                                      print("FOUND", nm, iters, q15, i0, mode, "at", st)
+          print("=== d[70:80] S^1 ===")
+          print(gen(S ^ 1, 100)[70:80])
           print("DONE")
           EOF
