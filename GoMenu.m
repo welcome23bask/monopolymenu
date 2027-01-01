@@ -39,6 +39,11 @@ static uint64_t gSeenSelf[16]; static int gSeenN = 0;
 static uint64_t gSeedRing[16]; static int gSeedRingN = 0;
 static long long gLastCapMs = 0;
 
+static uint64_t gHeapAddr = 0;
+static size_t gHeapSize = 0;
+static uint64_t gIdleSeen[32]; static int gIdleN = 0;
+static long long gIdleMs = 0;
+
 static long long nowMs(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -496,11 +501,59 @@ static void scanAll(void) {
     refreshUI();
 }
 
+#pragma mark - idle scan
+
+static void idleScan(void) {
+    if (!gPRClass) return;
+    long long t = nowMs();
+    if (t - gIdleMs < 2000) return;
+    gIdleMs = t;
+
+    if (!gHeapAddr || !gHeapSize) return;
+    vm_offset_t data = 0;
+    mach_msg_type_number_t dsz = 0;
+    if (vm_read(mach_task_self(), (vm_address_t)gHeapAddr, (vm_size_t)gHeapSize, &data, &dsz) != KERN_SUCCESS) return;
+    const uint8_t *base = (const uint8_t *)data;
+    int found = 0;
+    for (size_t off = 0; off + 0x40 <= (size_t)dsz; off += 8) {
+        uint64_t v;
+        memcpy(&v, base + off, 8);
+        if (v != gPRClass) continue;
+        uint64_t oa = gHeapAddr + off;
+        uint64_t qptr = 0;
+        uint32_t c = 0, i = 0, cnt = 0;
+        if (!readMem(oa + 0x20, &qptr, 8)) continue;
+        if (!readMem(oa + 0x28, &c, 4)) continue;
+        if (!readMem(oa + 0x2c, &i, 4)) continue;
+        if (!readMem(oa + 0x30, &cnt, 4)) continue;
+        if (cnt != 0 || i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
+        if (qptr < 0x100000000ULL) continue;
+        uint32_t Q[16];
+        if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
+        uint64_t seed = seedFromQ(Q);
+        if (!validSeed(seed, Q)) continue;
+        if (!isDiceSeed(seed)) continue;
+        int dup = 0;
+        for (int k = 0; k < gIdleN; k++) if (gIdleSeen[k] == oa) dup = 1;
+        if (dup) continue;
+        if (gIdleN < 32) gIdleSeen[gIdleN++] = oa;
+        int d1 = 0, d2 = 0;
+        simulate(seed, gRSState, &d1, &d2);
+        logLine([NSString stringWithFormat:@"IDLE addr=%llx seed=%llu k=%llu st=%lld pred=%d,%d",
+                 oa, (unsigned long long)seed,
+                 (unsigned long long)(seed ^ gRSSeed), gRSState, d1, d2]);
+        found++;
+    }
+    vm_deallocate(mach_task_self(), data, dsz);
+    if (found) logLine([NSString stringWithFormat:@"IDLE found=%d", found]);
+}
+
 #pragma mark - pref watcher
 
 static void pollDefaults(void) {
     @try {
         flushBufs();
+        idleScan();
         NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
         for (NSString *k in d) {
             NSString *vs = [d[k] description];
@@ -876,7 +929,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE68 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE69 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
