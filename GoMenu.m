@@ -151,18 +151,29 @@ static uint32_t inv_xs(uint32_t y) {
     return x;
 }
 
+static void seedQ(uint64_t seed, uint32_t *Q) {
+    uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
+    for (int k = 0; k < 16; k++) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; Q[k] = s; }
+    Q[15] = (uint32_t)((seed >> 32) ^ (seed & 0xFFFFFFFFu));
+}
+
 static uint64_t seedFromQ(const uint32_t *Q) {
     uint32_t lo = inv_xs(Q[0]);
     uint32_t hi = Q[15] ^ lo;
     return ((uint64_t)hi << 32) | lo;
 }
 
+static BOOL validSeed(uint64_t seed, const uint32_t *Q) {
+    uint32_t Qv[16];
+    seedQ(seed, Qv);
+    for (int k = 0; k < 16; k++) if (Qv[k] != Q[k]) return NO;
+    return YES;
+}
+
 static void simulate(uint64_t seed, long long state, int *a, int *b) {
     if (state < 0 || state > 2000000) return;
     uint32_t Q[16];
-    uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
-    for (int k = 0; k < 16; k++) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; Q[k] = s; }
-    Q[15] = (uint32_t)((seed >> 32) ^ (seed & 0xFFFFFFFFu));
+    seedQ(seed, Q);
     uint32_t c = 362436, idx = 15;
     for (long long k = 0; k < state; k++) cmwcStep(Q, &c, &idx);
     cmwcStep(Q, &c, &idx);
@@ -183,6 +194,7 @@ static void putBuf(int slot, const char *s, int len) {
 }
 
 static void addSeed(uint64_t seed) {
+    for (int i = 0; i < gSeedRingN; i++) if (gSeedRing[i] == seed) return;
     if (gSeedRingN < 16) gSeedRing[gSeedRingN++] = seed;
     else {
         for (int k = 1; k < 16; k++) gSeedRing[k - 1] = gSeedRing[k];
@@ -209,6 +221,7 @@ static void captureSeed(void *self) {
     uint32_t Q[16];
     if (!readMem(qptr + 0x20, Q, sizeof(Q))) return;
     uint64_t seed = seedFromQ(Q);
+    if (!validSeed(seed, Q)) return;
     addSeed(seed);
 
     char tmp[512];
@@ -384,9 +397,15 @@ static void cbInst(uint8_t *base, size_t len, uint64_t ra) {
         uint32_t Q[16];
         if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
         uint64_t seed = seedFromQ(Q);
+        if (!validSeed(seed, Q)) continue;
         addSeed(seed);
         logLine([NSString stringWithFormat:@"INSTPR addr=%llx seed=%llu st=%lld",
                  oa, (unsigned long long)seed, gRSState]);
+        int d1 = 0, d2 = 0;
+        simulate(seed, gRSState, &d1, &d2);
+        logLine([NSString stringWithFormat:@"PREDICT %d,%d st=%lld seed=%llu",
+                 d1, d2, gRSState, (unsigned long long)seed]);
+        gNextA = d1; gNextB = d2;
     }
 }
 
@@ -836,7 +855,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE63 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE64 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
