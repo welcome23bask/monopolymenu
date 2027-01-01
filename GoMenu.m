@@ -16,42 +16,12 @@ static NSFileHandle *gFH;
 static time_t gT0;
 static NSMutableDictionary *gWatched;
 static NSMutableSet *gSeenCa;
-static NSMutableDictionary *gFileSnap;
-static NSMutableDictionary *gKeySnap;
-static NSMutableArray *gBodies;
 static NSMutableArray *gTable;
-static int gCaCount, gKeyCount, gRollCount;
+static int gCaCount, gRollCount;
 static int gLastGo = -1;
 static BOOL gScanDone = NO;
-static unsigned long long gHitAddr = 0;
 static int gNextA = 0, gNextB = 0;
-
-static NSString *const kcService = @"mm.dice.predictor";
-
-static NSString *kcLoad(void) {
-    NSDictionary *q = @{(id)kSecClass: (id)kSecClassGenericPassword,
-                        (id)kSecAttrService: kcService,
-                        (id)kSecAttrAccount: @"table",
-                        (id)kSecReturnData: @YES,
-                        (id)kSecMatchLimit: (id)kSecMatchLimitOne};
-    CFTypeRef res = NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &res) == errSecSuccess && res) {
-        NSData *d = (__bridge_transfer NSData *)res;
-        return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-    }
-    return nil;
-}
-
-static void kcSave(NSString *s) {
-    NSDictionary *q = @{(id)kSecClass: (id)kSecClassGenericPassword,
-                        (id)kSecAttrService: kcService,
-                        (id)kSecAttrAccount: @"table"};
-    SecItemDelete((__bridge CFDictionaryRef)q);
-    if (!s.length) return;
-    NSMutableDictionary *a = [q mutableCopy];
-    a[(id)kSecValueData] = [s dataUsingEncoding:NSUTF8StringEncoding];
-    SecItemAdd((__bridge CFDictionaryRef)a, NULL);
-}
+static unsigned long long gHitAddr = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -66,27 +36,8 @@ static void logInit(void) {
     [gFH seekToEndOfFile];
     gWatched = [NSMutableDictionary new];
     gSeenCa = [NSMutableSet new];
-    gFileSnap = [NSMutableDictionary new];
-    gKeySnap = [NSMutableDictionary new];
-    gBodies = [NSMutableArray new];
     gTable = [NSMutableArray new];
-    gRollCount = 0;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    BOOL freshInstall = ![ud boolForKey:@"MMInstallMark"];
-    if (freshInstall) {
-        [ud setBool:YES forKey:@"MMInstallMark"];
-        [ud synchronize];
-    }
-    NSString *saved = kcLoad();
-    if (saved.length) {
-        NSArray *parts = [saved componentsSeparatedByString:@"|"];
-        if (parts.count) {
-            gRollCount = [parts[0] intValue];
-            for (NSUInteger i = 1; i < parts.count; i++)
-                if ([parts[i] length]) [gTable addObject:parts[i]];
-        }
-    }
-    if (freshInstall) gRollCount = 0;
+    gRollCount = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"MMRollCount"];
 }
 
 static void logLine(NSString *s) {
@@ -118,44 +69,16 @@ static void updateStat(NSString *t, UIColor *c) {
     });
 }
 
-static void saveState(void) {
-    NSMutableString *s = [NSMutableString stringWithFormat:@"%d", gRollCount];
-    for (NSString *e in gTable) [s appendFormat:@"|%@", e];
-    kcSave(s);
-}
-
 static void refreshPrediction(void) {
     NSString *next = @"?";
     if (gNextA > 0 && gNextB > 0) next = [NSString stringWithFormat:@"%d,%d", gNextA, gNextB];
     else if (gRollCount < (int)gTable.count) next = gTable[gRollCount];
     updateLabel([NSString stringWithFormat:@"NEXT: %@  (#%d)", next, gRollCount + 1]);
-    updateStat([NSString stringWithFormat:@"learned: %lu ca: %d mem: %@",
+    updateStat([NSString stringWithFormat:@"learned: %lu ca: %d pr: %@",
                 (unsigned long)gTable.count, gCaCount, gHitAddr ? @"hit" : @"-"], UIColor.whiteColor);
 }
 
 #pragma mark - helpers
-
-static uint64_t fnv1a(const void *buf, size_t len) {
-    const unsigned char *p = buf;
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= 1099511628211ULL; }
-    return h;
-}
-
-static NSString *hexStr(NSData *d, NSUInteger max) {
-    NSUInteger n = d.length < max ? d.length : max;
-    const uint8_t *b = d.bytes;
-    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
-    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
-    return s;
-}
-
-static NSString *shortPath(NSString *full) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *cont = [docs stringByDeletingLastPathComponent];
-    if ([full hasPrefix:cont]) return [full substringFromIndex:cont.length];
-    return full;
-}
 
 static NSString *shortPathOf(NSString *p) {
     if (p.length > 60) return [p substringToIndex:60];
@@ -253,66 +176,29 @@ static BOOL scanDice(const uint8_t *b, NSUInteger n, int depth, int *d1, int *d2
     return NO;
 }
 
-static void walkProto(const uint8_t *b, NSUInteger n, int depth, NSMutableString *out, int *cnt) {
-    NSUInteger i = 0;
-    while (i < n && *cnt < 1500 && out.length < 12000) {
-        uint64_t key = 0;
-        if (!readVarint(b, n, &i, &key)) break;
-        uint32_t f = (uint32_t)(key >> 3), wt = (uint32_t)(key & 7);
-        if (f == 0) { [out appendFormat:@"BAD "]; break; }
-        if (wt == 0) {
-            uint64_t v = 0;
-            if (!readVarint(b, n, &i, &v)) break;
-            [out appendFormat:@"%u=%llu ", f, v];
-        } else if (wt == 2) {
-            uint64_t len = 0;
-            if (!readVarint(b, n, &i, &len)) break;
-            if (len > n || i + len > n) { [out appendFormat:@"TRUNC%u ", f]; break; }
-            BOOL printable = (len > 0 && len <= 64);
-            for (uint64_t k = 0; k < len && printable; k++) {
-                uint8_t c = b[i + k];
-                if (c < 0x20 || c > 0x7e) printable = NO;
-            }
-            if (printable) {
-                [out appendFormat:@"%u=\"%.*s\" ", f, (int)len, (const char *)(b + i)];
-            } else if (depth == 0 && (f == 102 || f == 104 || f == 105)) {
-                [out appendFormat:@"%u#%llu ", f, len];
-            } else if (depth < 5 && len > 2) {
-                [out appendFormat:@"%u{ ", f];
-                walkProto(b + i, (NSUInteger)len, depth + 1, out, cnt);
-                [out appendFormat:@"} "];
-            } else {
-                [out appendFormat:@"%u#%llu ", f, len];
-            }
-            i += (NSUInteger)len;
-        } else if (wt == 5) {
-            i += 4; [out appendFormat:@"%u:32 ", f];
-        } else if (wt == 1) {
-            i += 8; [out appendFormat:@"%u:64 ", f];
-        } else {
-            break;
-        }
-        (*cnt)++;
-    }
+#pragma mark - PseudoRandom object scan
+
+static BOOL readMem(uint64_t addr, void *buf, size_t len) {
+    vm_size_t out = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr, (vm_size_t)len,
+                                         (vm_address_t)buf, &out);
+    return kr == KERN_SUCCESS && out == len;
 }
 
-#pragma mark - memory scan
+static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx, uint32_t *out) {
+    uint32_t i = (*idx + 1) & 15;
+    uint64_t t = (uint64_t)Q[i] * 0x1d0a0f6eULL + (uint64_t)(*c);
+    uint32_t cn = (uint32_t)(t >> 32);
+    uint32_t x = (uint32_t)(t & 0xFFFFFFFFu) + cn;
+    if (cn > x) { cn++; x++; }
+    Q[i] = 0xFFFFFFFEu - x;
+    *c = cn;
+    *idx = i;
+    *out = Q[i];
+}
 
-static void scanForSequence(void) {
+static void scanForPR(void) {
     @try {
-        int32_t pat[64];
-        int pn = 0;
-        for (int i = 0; i < (int)gTable.count && pn < 60; i++) {
-            NSArray *parts = [gTable[i] componentsSeparatedByString:@","];
-            if (parts.count != 2) continue;
-            pat[pn++] = (int32_t)[parts[0] intValue];
-            pat[pn++] = (int32_t)[parts[1] intValue];
-        }
-        if (pn < 8) {
-            logLine([NSString stringWithFormat:@"SCAN skip pairs=%d", pn / 2]);
-            return;
-        }
-        size_t need = (size_t)pn * sizeof(int32_t);
         vm_address_t addr = 0;
         unsigned long long scanned = 0;
         int hits = 0;
@@ -328,43 +214,50 @@ static void scanForSequence(void) {
             if (kr != KERN_SUCCESS) break;
             addr = region + size;
             if (!(info.protection & VM_PROT_READ)) continue;
-            if (size < need || size > (vm_size_t)400 * 1024 * 1024) continue;
+            if (size < 64 || size > (vm_size_t)200 * 1024 * 1024) continue;
             if (scanned > 1200ULL * 1024 * 1024) break;
             vm_offset_t data = 0;
             mach_msg_type_number_t dsz = 0;
             if (vm_read(mach_task_self(), region, (vm_size_t)size, &data, &dsz) != KERN_SUCCESS) continue;
             scanned += size;
             const uint8_t *base = (const uint8_t *)data;
-            size_t cnt = (size_t)dsz / 4;
-            const int32_t *p32 = (const int32_t *)base;
-            for (size_t i = 0; i + (size_t)pn <= cnt; i++) {
-                if (p32[i] != pat[0]) continue;
-                if (memcmp(p32 + i, pat, need) == 0) {
-                    unsigned long long a = (unsigned long long)(region + i * 4);
-                    logLine([NSString stringWithFormat:@"SCANHIT %llx", a]);
-                    gHitAddr = a;
-                    hits++;
-                    NSMutableString *nx = [NSMutableString string];
-                    int vals[40]; int vn = 0;
-                    for (int k = 0; k < 40 && i + (size_t)pn + (size_t)k < cnt; k++) {
-                        int32_t v = p32[i + (size_t)pn + (size_t)k];
-                        [nx appendFormat:@"%d ", v];
-                        if (vn < 40) vals[vn++] = v;
-                    }
-                    logLine([NSString stringWithFormat:@"SCANNEXT %@", nx]);
-                    if (vn >= 2 && vals[0] >= 1 && vals[0] <= 6 && vals[1] >= 1 && vals[1] <= 6) {
-                        gNextA = vals[0]; gNextB = vals[1];
-                    }
-                    if (hits >= 4) break;
+            for (size_t off = 8; off + 8 <= (size_t)dsz; off += 4) {
+                uint32_t v;
+                memcpy(&v, base + off, 4);
+                if (v != 362436u) continue;
+                uint32_t idx;
+                memcpy(&idx, base + off + 4, 4);
+                if (idx > 15) continue;
+                uint64_t qptr;
+                memcpy(&qptr, base + off - 8, 8);
+                if (qptr < 0x100000000ULL) continue;
+                uint32_t hdr[2];
+                if (!readMem(qptr + 0x18, hdr, 8)) continue;
+                if (hdr[0] != 16) continue;
+                uint32_t Q[16];
+                if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
+                uint32_t c = v, i2 = idx;
+                uint32_t out1, out2;
+                cmwcStep(Q, &c, &i2, &out1);
+                cmwcStep(Q, &c, &i2, &out2);
+                int d1 = 1 + (int)(((uint64_t)out1 * 6) >> 32);
+                int d2 = 1 + (int)(((uint64_t)out2 * 6) >> 32);
+                unsigned long long a = (unsigned long long)(region + off - 8);
+                logLine([NSString stringWithFormat:@"PSR %llx q=%llx i=%u next=%d,%d", a, qptr, idx, d1, d2]);
+                gHitAddr = a;
+                if (d1 >= 1 && d1 <= 6 && d2 >= 1 && d2 <= 6) {
+                    gNextA = d1; gNextB = d2;
                 }
+                hits++;
+                if (hits >= 8) break;
             }
             vm_deallocate(mach_task_self(), data, dsz);
-            if (hits >= 4) break;
+            if (hits >= 8) break;
         }
-        logLine([NSString stringWithFormat:@"SCAN done scanned=%llu hits=%d", scanned, hits]);
+        logLine([NSString stringWithFormat:@"PSRSCAN done scanned=%llu hits=%d", scanned, hits]);
         refreshPrediction();
     } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"SCAN exc %@", e.reason]);
+        logLine([NSString stringWithFormat:@"PSRSCAN exc %@", e.reason]);
     }
 }
 
@@ -387,7 +280,8 @@ static void pollDefaults(void) {
         else if (cur > gLastGo) {
             gRollCount += (int)(cur - gLastGo);
             gLastGo = (int)cur;
-            saveState();
+            [[NSUserDefaults standardUserDefaults] setInteger:gRollCount forKey:@"MMRollCount"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
             logLine([NSString stringWithFormat:@"ROLLCOUNT %d", gRollCount]);
             refreshPrediction();
         } else if (cur < gLastGo) gLastGo = (int)cur;
@@ -419,25 +313,21 @@ static void pollCa(void) {
             int k = detectKeyOff(d, &off);
             if (k < 0) continue;
             NSData *dec = xorData(d, (uint8_t)k);
-            const uint8_t *b = dec.bytes;
-            NSUInteger dn = dec.length;
-            NSMutableString *out = [NSMutableString string];
-            int cnt = 0;
-            walkProto(b + off, dn - (NSUInteger)off, 0, out, &cnt);
-            logLine([NSString stringWithFormat:@"CAPROTO %@ %@", n, out]);
             int d1 = 0, d2 = 0;
-            if (scanDice(b + off, dn - (NSUInteger)off, 0, &d1, &d2)) {
+            if (scanDice((const uint8_t *)dec.bytes + off, dec.length - (NSUInteger)off, 0, &d1, &d2)) {
                 NSString *pair = [NSString stringWithFormat:@"%d,%d", d1, d2];
                 logLine([NSString stringWithFormat:@"DICE %@ %@", n, pair]);
                 if (gRollCount >= 1) {
                     while ((int)gTable.count < gRollCount) [gTable addObject:@"?"];
                     gTable[gRollCount - 1] = pair;
-                    saveState();
+                    [[NSUserDefaults standardUserDefaults] setObject:[gTable componentsJoinedByString:@"|"] forKey:@"MMTable"];
+                    [[NSUserDefaults standardUserDefaults] synchronize];
                     logLine([NSString stringWithFormat:@"LEARN #%d = %@", gRollCount, pair]);
-                    if (!gScanDone && gTable.count >= 6) {
-                        gScanDone = YES;
-                        dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForSequence(); });
-                    }
+                }
+                gNextA = 0; gNextB = 0;
+                if (!gScanDone && gTable.count >= 4) {
+                    gScanDone = YES;
+                    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
                 }
                 refreshPrediction();
             }
@@ -454,128 +344,6 @@ static void pollCa(void) {
     }
 }
 
-#pragma mark - file / keychain diff
-
-static BOOL noisePath(NSString *p) {
-    NSString *l = p.lowercaseString;
-    if ([l containsString:@"bugsnag"]) return YES;
-    if ([l containsString:@"adjust"]) return YES;
-    if ([l containsString:@"google"]) return YES;
-    if ([l containsString:@"helpshift"]) return YES;
-    if ([l containsString:@"facebook"]) return YES;
-    if ([l containsString:@"httpstorages"]) return YES;
-    if ([l containsString:@"webkit"]) return YES;
-    if ([l containsString:@"cookies"]) return YES;
-    if ([l containsString:@"unityads"]) return YES;
-    if ([l containsString:@"firebase"]) return YES;
-    if ([l containsString:@"/apm"]) return YES;
-    if ([l containsString:@"appmetrica"]) return YES;
-    return NO;
-}
-
-static void walkFiles(NSString *dir, NSMutableArray *out, int depth) {
-    if (depth > 4 || out.count > 400) return;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSArray *items = [fm contentsOfDirectoryAtPath:dir error:nil];
-    for (NSString *n in items) {
-        if (out.count > 400) return;
-        NSString *full = [dir stringByAppendingPathComponent:n];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:full isDirectory:&isDir]) continue;
-        if (noisePath(full)) continue;
-        if (isDir) {
-            if ([n isEqualToString:@"Caches"] || [n isEqualToString:@"Snapshots"]) continue;
-            walkFiles(full, out, depth + 1);
-        } else {
-            if ([n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
-            if ([n isEqualToString:@"golog.txt"]) continue;
-            [out addObject:full];
-        }
-    }
-}
-
-static void pollFiles(void) {
-    @try {
-        NSMutableArray *files = [NSMutableArray array];
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        NSString *lib = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
-        walkFiles(docs, files, 0);
-        walkFiles(lib, files, 0);
-        NSMutableSet *seen = [NSMutableSet set];
-        for (NSString *full in files) {
-            [seen addObject:full];
-            NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:full error:nil];
-            unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];
-            if (sz > 262144) continue;
-            NSData *d = [NSData dataWithContentsOfFile:full];
-            if (!d) continue;
-            uint64_t h = fnv1a(d.bytes, d.length);
-            NSDictionary *prev = gFileSnap[full];
-            if (!prev) {
-                gFileSnap[full] = @{@"h": @(h)};
-            } else if ([prev[@"h"] unsignedLongLongValue] != h) {
-                logLine([NSString stringWithFormat:@"FILECHG %@ sz=%llu h=%016llx", shortPath(full), sz, h]);
-                gFileSnap[full] = @{@"h": @(h)};
-            }
-        }
-        for (NSString *full in gFileSnap.allKeys) {
-            if (![seen containsObject:full]) {
-                logLine([NSString stringWithFormat:@"FILEDEL %@", shortPath(full)]);
-                [gFileSnap removeObjectForKey:full];
-            }
-        }
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"FILE exc %@", e.reason]);
-    }
-}
-
-static BOOL keyInteresting(NSString *key) {
-    NSString *k = key.lowercaseString;
-    return [k containsString:@"scopely"] || [k containsString:@"monopolygo"] ||
-           [k containsString:@"withbuddies"] || [k containsString:@"tophat"] ||
-           [k containsString:@"playgami"];
-}
-
-static void pollKeychain(void) {
-    @try {
-        NSArray *classes = @[(id)kSecClassGenericPassword, (id)kSecClassInternetPassword, (id)kSecClassKey];
-        NSMutableDictionary *now = [NSMutableDictionary new];
-        int total = 0;
-        for (id cls in classes) {
-            NSDictionary *q = @{(id)kSecClass: cls,
-                                (id)kSecReturnAttributes: @YES,
-                                (id)kSecReturnData: @YES,
-                                (id)kSecMatchLimit: (id)kSecMatchLimitAll};
-            CFTypeRef res = NULL;
-            OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &res);
-            if (st != errSecSuccess || !res) continue;
-            NSArray *items = (__bridge_transfer NSArray *)res;
-            if (![items isKindOfClass:NSArray.class]) continue;
-            for (NSDictionary *it in items) {
-                if (![it isKindOfClass:NSDictionary.class]) continue;
-                total++;
-                id svc = it[(id)kSecAttrService];
-                id acct = it[(id)kSecAttrAccount];
-                NSData *dat = it[(id)kSecValueData];
-                if (![dat isKindOfClass:NSData.class]) dat = [NSData data];
-                NSString *key = [NSString stringWithFormat:@"%@|%@|%@", cls, svc ?: @"-", acct ?: @"-"];
-                uint64_t h = fnv1a(dat.bytes, dat.length);
-                NSString *val = [NSString stringWithFormat:@"%llu|%016llx", (unsigned long long)dat.length, h];
-                now[key] = val;
-                if (keyInteresting(key) && (!gKeySnap[key] || ![gKeySnap[key] isEqualToString:val]))
-                    logLine([NSString stringWithFormat:@"KEYCHG %@ len=%lu", key, (unsigned long)dat.length]);
-            }
-        }
-        if (total != gKeyCount) {
-            gKeyCount = total;
-            logLine([NSString stringWithFormat:@"KCCOUNT total=%d", total]);
-        }
-        gKeySnap = now;
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"KC exc %@", e.reason]);
-    }
-}
-
 static void startWatcher(void) {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         int tick = 0;
@@ -584,7 +352,6 @@ static void startWatcher(void) {
             @autoreleasepool {
                 pollDefaults();
                 pollCa();
-                if ((tick % 25) == 0) { pollFiles(); pollKeychain(); }
                 if ((tick % 10) == 0) refreshPrediction();
                 tick++;
             }
@@ -641,112 +408,11 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network (bodies via delegate wrapper)
+#pragma mark - network (observer)
 
 static BOOL isInterestingHost(NSString *h) {
     return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
 }
-
-static BOOL wantsFullBody(NSString *p) {
-    return [p containsString:@"clientactionsequences"] ||
-           [p containsString:@"get-state"] ||
-           [p containsString:@"user-state"];
-}
-
-static void logBody(NSString *tag, NSString *path, NSData *d) {
-    if (!d.length) return;
-    if (wantsFullBody(path)) {
-        NSMutableString *out = [NSMutableString string];
-        int cnt = 0;
-        walkProto(d.bytes, d.length, 0, out, &cnt);
-        logLine([NSString stringWithFormat:@"PROTO %@ %@", tag, out]);
-    }
-}
-
-static void storeBody(NSString *tag, NSData *d) {
-    if (!d.length) return;
-    @synchronized (gBodies) {
-        [gBodies addObject:@{@"tag": tag, @"d": d}];
-        while (gBodies.count > 8) [gBodies removeObjectAtIndex:0];
-    }
-}
-
-@interface MMDel : NSObject
-@property (nonatomic, strong) id target;
-@property (nonatomic, strong) NSMutableDictionary *bufs;
-@end
-
-@implementation MMDel
-
-- (instancetype)initWithTarget:(id)t {
-    self = [super init];
-    if (self) { _target = t; _bufs = [NSMutableDictionary new]; }
-    return self;
-}
-
-- (BOOL)respondsToSelector:(SEL)sel {
-    if ([super respondsToSelector:sel]) return YES;
-    return [self.target respondsToSelector:sel];
-}
-
-- (BOOL)conformsToProtocol:(Protocol *)p {
-    if ([super conformsToProtocol:p]) return YES;
-    return [self.target conformsToProtocol:p];
-}
-
-- (BOOL)isKindOfClass:(Class)c {
-    if ([super isKindOfClass:c]) return YES;
-    return [self.target isKindOfClass:c];
-}
-
-- (id)forwardingTargetForSelector:(SEL)sel {
-    if ([self.target respondsToSelector:sel]) return self.target;
-    return nil;
-}
-
-- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
-    NSNumber *k = @(task.taskIdentifier);
-    @synchronized (self.bufs) {
-        NSMutableData *b = self.bufs[k];
-        if (!b) { b = [NSMutableData data]; self.bufs[k] = b; }
-        if (b.length < 400000) [b appendData:data];
-    }
-    if ([self.target respondsToSelector:_cmd])
-        ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))objc_msgSend)
-            (self.target, _cmd, session, task, data);
-}
-
-- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
-    didReceiveResponse:(NSURLResponse *)response
-     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
-    if ([self.target respondsToSelector:_cmd]) {
-        ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSURLResponse *,
-                   void (^)(NSURLSessionResponseDisposition)))objc_msgSend)
-            (self.target, _cmd, session, task, response, completionHandler);
-    } else {
-        completionHandler(NSURLSessionResponseAllow);
-    }
-}
-
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    NSString *p = task.originalRequest.URL.path ?: @"";
-    NSNumber *k = @(task.taskIdentifier);
-    NSData *body = nil;
-    @synchronized (self.bufs) {
-        body = [self.bufs[k] copy];
-        [self.bufs removeObjectForKey:k];
-    }
-    if (body.length && wantsFullBody(p)) {
-        NSString *tag = [NSString stringWithFormat:@"RESP:%@", shortPathOf(p)];
-        storeBody(tag, body);
-        logBody(tag, p, body);
-    }
-    if ([self.target respondsToSelector:_cmd])
-        ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *))objc_msgSend)
-            (self.target, _cmd, session, task, error);
-}
-
-@end
 
 static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
 
@@ -772,12 +438,7 @@ static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
     return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
 }
 static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
-    if (del == nil)
-        return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, nil, q);
-    MMDel *p = [[MMDel alloc] initWithTarget:del];
-    NSURLSession *s = ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, p, q);
-    if (s) objc_setAssociatedObject(s, "mm_session_del", p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return s;
+    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, del, q);
 }
 static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
@@ -808,13 +469,12 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (all)");
+    logLine(@"net hooks installed (observer)");
 }
 
 @interface MMBtn : NSObject
 - (void)copyTapped:(id)s;
 - (void)scanTapped:(id)s;
-- (void)clearTapped:(id)s;
 @end
 @implementation MMBtn
 - (void)copyTapped:(id)s {
@@ -827,14 +487,7 @@ static void installNetHooks(void) {
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN tapped");
     updateLabel(@"SCANNING");
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForSequence(); });
-}
-- (void)clearTapped:(id)s {
-    gRollCount = 0;
-    [gTable removeAllObjects];
-    saveState();
-    logLine(@"TABLE cleared");
-    refreshPrediction();
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
 @end
 static MMBtn *gBtn;
@@ -903,22 +556,13 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:b];
 
         UIButton *s = [UIButton buttonWithType:UIButtonTypeSystem];
-        s.frame = CGRectMake(0, 88, 100, 44);
+        s.frame = CGRectMake(0, 88, 140, 44);
         [s setTitle:@"SCAN" forState:UIControlStateNormal];
         [s setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         s.titleLabel.font = [UIFont boldSystemFontOfSize:16];
         s.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
         [s addTarget:gBtn action:@selector(scanTapped:) forControlEvents:UIControlEventTouchUpInside];
         [gWin.rootViewController.view addSubview:s];
-
-        UIButton *c = [UIButton buttonWithType:UIButtonTypeSystem];
-        c.frame = CGRectMake(110, 88, 100, 44);
-        [c setTitle:@"CLEAR" forState:UIControlStateNormal];
-        [c setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        c.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-        c.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
-        [c addTarget:gBtn action:@selector(clearTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [gWin.rootViewController.view addSubview:c];
 
         logLine(@"overlay built");
         refreshPrediction();
@@ -929,7 +573,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE26 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE27 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
