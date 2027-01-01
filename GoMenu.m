@@ -25,8 +25,9 @@ static NSString *gInfo;
 static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
-static char gBuf[4][512];
-static volatile int gBufLen[4];
+
+static char gQ[8][512];
+static volatile int gQH = 0, gQT = 0;
 
 static uint64_t gBestRS = 0;
 static long long gRSState = 0;
@@ -36,7 +37,13 @@ static int gNextA = 0, gNextB = 0;
 
 static uint64_t gSeenSelf[16]; static int gSeenN = 0;
 static uint64_t gSeedRing[16]; static int gSeedRingN = 0;
-static uint64_t gDiceSelf = 0;
+static long long gLastCapMs = 0;
+
+static long long nowMs(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000LL;
+}
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -172,8 +179,7 @@ static BOOL validSeed(uint64_t seed, const uint32_t *Q) {
 }
 
 static BOOL isDiceSeed(uint64_t seed) {
-    uint64_t k = seed ^ gRSSeed;
-    return k < (1ULL << 24);
+    return (seed ^ gRSSeed) < (1ULL << 24);
 }
 
 static void simulate(uint64_t seed, long long state, int *a, int *b) {
@@ -192,11 +198,13 @@ static void simulate(uint64_t seed, long long state, int *a, int *b) {
 
 #pragma mark - hooks
 
-static void putBuf(int slot, const char *s, int len) {
+static void queueLine(const char *s, int len) {
     if (len > 500) len = 500;
-    memcpy(gBuf[slot], s, len);
-    gBuf[slot][len] = 0;
-    gBufLen[slot] = len;
+    int next = (gQT + 1) & 7;
+    if (next == gQH) return;
+    memcpy(gQ[gQT], s, len);
+    gQ[gQT][len] = 0;
+    gQT = next;
 }
 
 static void addSeed(uint64_t seed) {
@@ -231,21 +239,24 @@ static void captureSeed(void *self) {
     if (!isDiceSeed(seed)) return;
     addSeed(seed);
 
+    long long t = nowMs();
+    int first = (t - gLastCapMs) > 2000;
+    gLastCapMs = t;
+
     char tmp[512];
     int n = snprintf(tmp, sizeof(tmp),
-                     "NEWPR self=%llx c=%u i=%u seed=%llu k=%llu st=%lld",
-                     (unsigned long long)a, c, i,
-                     (unsigned long long)seed,
-                     (unsigned long long)(seed ^ gRSSeed), gRSState);
-    putBuf(0, tmp, n);
+                     "NEWPR self=%llx seed=%llu k=%llu st=%lld first=%d",
+                     (unsigned long long)a, (unsigned long long)seed,
+                     (unsigned long long)(seed ^ gRSSeed), gRSState, first);
+    queueLine(tmp, n);
 
-    long long st = gRSState;
     int d1 = 0, d2 = 0;
-    simulate(seed, st, &d1, &d2);
-    n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu self=%llx",
-                 d1, d2, st, (unsigned long long)seed, (unsigned long long)a);
-    putBuf(1, tmp, n);
-    if (gDiceSelf == 0 || gDiceSelf == a) {
+    simulate(seed, gRSState, &d1, &d2);
+    n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu self=%llx first=%d",
+                 d1, d2, gRSState, (unsigned long long)seed, (unsigned long long)a, first);
+    queueLine(tmp, n);
+
+    if (first) {
         gNextA = d1; gNextB = d2;
     }
 }
@@ -265,15 +276,10 @@ static uint32_t hook198(void *self, int a, int b) {
 }
 
 static void flushBufs(void) {
-    for (int n = 0; n < 2; n++) {
-        if (gBufLen[n] > 0) {
-            int len = gBufLen[n];
-            gBufLen[n] = 0;
-            char tmp[513];
-            memcpy(tmp, gBuf[n], len);
-            tmp[len] = 0;
-            logLine([NSString stringWithUTF8String:tmp]);
-        }
+    while (gQH != gQT) {
+        int h = gQH;
+        gQH = (gQH + 1) & 7;
+        logLine([NSString stringWithUTF8String:gQ[h]]);
     }
 }
 
@@ -632,6 +638,7 @@ static void pollCa(void) {
                 gSeenN = 0;
                 gSeedRingN = 0;
                 gNextA = 0; gNextB = 0;
+                gLastCapMs = 0;
                 dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
             }
         }
@@ -867,7 +874,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE65 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE66 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
