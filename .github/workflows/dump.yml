@@ -5,30 +5,66 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: get ipa
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download clean -p '*.ipa' -D .
-      - name: unpack
+      - name: brute
         run: |
-          mkdir -p work
-          cd work
-          unzip -q ../*.ipa
-          cd ..
-      - name: disasm
-        run: |
-          python3 -m pip install --quiet --break-system-packages capstone || python3 -m pip install --quiet --user capstone
           python3 - <<'EOF'
-          import glob
-          import capstone
-          path = glob.glob("work/Payload/*.app/Frameworks/UnityFramework.framework/UnityFramework")[0]
-          data = open(path, "rb").read()
-          md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
-          for name, rva in [("CappedCtor", 0x267a544), ("DecorCtor", 0x267b414)]:
-              print("=" * 25, name, hex(rva))
-              for ins in md.disasm(data[rva:rva + 300], rva):
-                  print("%x  %s %s" % (ins.address, ins.mnemonic, ins.op_str))
-                  if ins.mnemonic in ("ret", "retab"):
-                      break
+          MASK = 0xFFFFFFFF
+          S = 18446744072600298928
+          I = 1
+          WANT = [6,2, 1,5, 4,5, 2,6, 2,6, 4,1]
+          def xs(s):
+              s ^= (s << 13) & MASK
+              s ^= (s >> 17)
+              s ^= (s << 5) & MASK
+              return s & MASK
+          def build(seed):
+              Q = [0]*16
+              s = seed & MASK
+              for i in range(16):
+                  s = xs(s)
+                  Q[i] = s
+              Q[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
+              return [Q, 362436, 15]
+          def cmwc(st):
+              Q, c, i = st
+              i = (i + 1) & 15
+              t = Q[i] * 0x1d0a0f6e + c
+              c = (t >> 32) & MASK
+              x = (t & MASK) + c
+              if c > x:
+                  c += 1
+                  x += 1
+              x &= MASK
+              c &= MASK
+              Q[i] = (0xFFFFFFFE - x) & MASK
+              return Q[i], [Q, c, i]
+          seeds = {"S^I": S ^ I, "S": S, "S+I": S + I, "S-I": S - I,
+                   "hi^lo": (S >> 32) ^ (S & MASK), "I": I}
+          for sname, seed in seeds.items():
+              for mode in ("stream", "perroll"):
+                  for pre0 in (60, 59, 61, 62, 58, 0):
+                      st = build(seed)
+                      for _ in range(pre0):
+                          _, st = cmwc(st)
+                      out = []
+                      if mode == "stream":
+                          for k in range(12):
+                              v, st = cmwc(st)
+                              out.append(v)
+                      else:
+                          base = pre0
+                          for r in range(6):
+                              st = build(seed)
+                              for _ in range(base + r*2):
+                                  _, st = cmwc(st)
+                              for k in range(2):
+                                  v, st = cmwc(st)
+                                  out.append(v)
+                      for span in (6, 5, 7):
+                          dice = [1 + ((v * span) >> 32) for v in out]
+                          if dice == WANT:
+                              print("MATCH", sname, mode, "pre", pre0, "span", span)
+                          if dice[:12] == WANT[:12]:
+                              print("MATCH12", sname, mode, pre0, span)
           print("DONE")
           EOF
