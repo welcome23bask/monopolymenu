@@ -260,6 +260,7 @@ static void captureSeed(void *self) {
 
     if (first) {
         gNextA = d1; gNextB = d2;
+        refreshUI();
     }
 }
 
@@ -639,7 +640,6 @@ static void pollCa(void) {
                 }
                 gSeenN = 0;
                 gSeedRingN = 0;
-                gNextA = 0; gNextB = 0;
                 gLastCapMs = 0;
                 dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
             }
@@ -876,7 +876,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE67 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE68 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
