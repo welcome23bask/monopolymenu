@@ -5,56 +5,82 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: brute
+      - name: check
         run: |
-          cat > s.c <<'EOF'
-          #include <stdio.h>
-          #include <stdint.h>
+          python3 - <<'EOF'
+          MASK = 0xFFFFFFFF
+          M = 0x1d0a0f6e
 
-          #define MULT 0x1d0a0f6eU
+          def xs(s):
+              s ^= (s << 13) & MASK
+              s ^= (s >> 17)
+              s ^= (s << 5) & MASK
+              return s & MASK
 
-          static const int W[8] = {4,5,4,3,6,6,5,2};
+          def step(Q, c, i):
+              i = (i + 1) & 15
+              t = Q[i] * M + c
+              c = (t >> 32) & MASK
+              x = ((t & MASK) + c) & MASK
+              if c > x:
+                  c = (c + 1) & MASK
+                  x = (x + 1) & MASK
+              Q[i] = (0xFFFFFFFE - x) & MASK
+              return c, i
 
-          static int gen(uint64_t seed, int *d, int n) {
-              uint32_t Q[16];
-              uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
-              for (int i = 0; i < 16; i++) {
-                  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
-                  Q[i] = s;
-              }
-              Q[15] = (uint32_t)((seed >> 32) ^ (seed & 0xFFFFFFFFu));
-              uint32_t c = 362436, idx = 15;
-              for (int k = 0; k < n; k++) {
-                  idx = (idx + 1) & 15;
-                  uint64_t t = (uint64_t)Q[idx] * MULT + c;
-                  c = (uint32_t)(t >> 32);
-                  uint32_t x = (uint32_t)t + c;
-                  if (c > x) { c++; x++; }
-                  Q[idx] = 0xFFFFFFFEu - x;
-                  d[k] = 1 + (int)(((uint64_t)Q[idx] * 6) >> 32);
-              }
-              return 0;
-          }
+          def dice(v):
+              return 1 + ((v * 6) >> 32)
 
-          int main(void) {
-              uint64_t S = 18446744072600298928ULL;
-              int d[82];
-              for (uint64_t k = 0; k < (1ULL << 24); k++) {
-                  for (int mode = 0; mode < 2; mode++) {
-                      uint64_t seed = mode ? (S + k) : (S ^ k);
-                      gen(seed, d, 82);
-                      int ok72 = 1, ok74 = 1;
-                      for (int i = 0; i < 8; i++) {
-                          if (d[72 + i] != W[i]) ok72 = 0;
-                          if (d[74 + i] != W[i]) ok74 = 0;
-                      }
-                      if (ok72) printf("HIT72 mode=%d k=%llu seed=%llu\n", mode, (unsigned long long)k, (unsigned long long)seed);
-                      if (ok74) printf("HIT74 mode=%d k=%llu seed=%llu\n", mode, (unsigned long long)k, (unsigned long long)seed);
-                  }
-              }
-              printf("DONE\n");
-              return 0;
-          }
+          QC = [0x7d55c062,0x479a6fd4,0x0f28515e,0xeaec6857,0x0597dc51,0x6a8bda23,
+                0xe4cc3020,0x4d30c13b,0x93c533f5,0xca842c0a,0x4e6245fd,0x5c5472d5,
+                0x193cec4e,0x845168d8,0x83f73355,0xed3014dc]
+          cC, iC = 344956493, 9
+
+          print("=== seed from Q[15] ===")
+          for q15 in (QC[15], 0x42d39c09, 0x42d2eaa9):
+              lo = q15 ^ 0xFFFFFFFF
+              print("q15=%08x lo=%08x xs(lo)=%08x" % (q15, lo, xs(lo)))
+
+          print("=== does xs(lo) match Q[0]? ===")
+          print("QC[0]=%08x  xs(QC[15]^0xffffffff)=%08x" % (QC[0], xs(QC[15] ^ 0xFFFFFFFF)))
+
+          print("=== step QC forward 2 ===")
+          Q = QC[:]
+          c, i = cC, iC
+          for k in range(2):
+              c, i = step(Q, c, i)
+              print("  die", dice(Q[i]))
+          print("next pair", dice(Q[i]) if False else "")
+
+          print("=== simulate S^1 for 74 steps ===")
+          seed = 0xFFFFFFFFBDE225B1
+          Q2 = [0]*16
+          s = seed & MASK
+          for k in range(16):
+              s = xs(s)
+              Q2[k] = s
+          Q2[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
+          c2, i2 = 362436, 15
+          for k in range(74):
+              c2, i2 = step(Q2, c2, i2)
+          print("sim Q =", " ".join("%08x" % v for v in Q2))
+          print("obs Q =", " ".join("%08x" % v for v in QC))
+          print("sim c=%d i=%d   obs c=%d i=%d" % (c2, i2, cC, iC))
+          print("match:", Q2 == QC and c2 == cC and i2 == iC)
+
+          print("=== dice from sim at 72,73 ===")
+          seed = 0xFFFFFFFFBDE225B1
+          Q3 = [0]*16
+          s = seed & MASK
+          for k in range(16):
+              s = xs(s)
+              Q3[k] = s
+          Q3[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
+          c3, i3 = 362436, 15
+          out = []
+          for k in range(80):
+              c3, i3 = step(Q3, c3, i3)
+              out.append(dice(Q3[i3]))
+          print("d[72:80] =", out[72:80])
+          print("DONE")
           EOF
-          gcc -O2 -o s s.c
-          ./s
