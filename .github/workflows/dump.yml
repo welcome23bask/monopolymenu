@@ -5,19 +5,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: dotnetrandom
+      - name: dotnetrandom2
         run: |
-          cat > sa.py <<'PY'
+          cat > sa2.py <<'PY'
           MBIG = 2147483647
           MSEED = 161803398
+          S = 18446744072600298928
+          KS = [203, 160, 113]
+          STS = [84, 86, 88]
 
           HEXES = [
               "7820820c01000000000000000000000000000000000000003800000000000000000000007cafdd583b0947367e367758a1a9397353ecdd2788359638d9ee29212e448c16a942ae2fff863275c6d5c53581669555ea2c075a11f5c13e680a7669",
               "7820820c01000000000000000000000000000000000000003800000000000000000000002032b62ff725d24b582d8852d2fc3d6fcba9506cf4c1686b708b7f4c21f987549aacda214119251fb71c4344fd84b75d6bd6cc19b41543580408a663",
               "7820820c01000000000000000000000000000000000000003800000000000000000000006962cd2dc668b77350b3fb6b48be137df424f00fa9f0ad69e01b8e5d2cc1c66b0ec3775b72f78a5986117b64af8d75448919726c9b97f0256373bc46",
           ]
-          KS = [203, 160, 113]
-          STS = [84, 86, 88]
+
+          def i32(x):
+              x &= 0xFFFFFFFF
+              return x - 0x100000000 if x & 0x80000000 else x
 
           def parse(hexs):
               b = bytes.fromhex(hexs)
@@ -28,43 +33,27 @@ jobs:
               return []
 
           def dotnet_sa(seed):
+              seed = i32(seed)
               sub = 2147483647 if seed == -2147483648 else abs(seed)
-              mj = MSEED - sub
+              mj = i32(MSEED - sub)
               sa = [0] * 56
               sa[55] = mj
               mk = 1
               for i in range(1, 55):
                   ii = (21 * i) % 55
                   sa[ii] = mk
-                  mk = mj - mk
+                  mk = i32(mj - mk)
                   if mk < 0:
-                      mk += MBIG
+                      mk = i32(mk + MBIG)
                   mj = sa[ii]
               for _ in range(1, 5):
                   for i in range(1, 56):
-                      sa[i] -= sa[1 + (i + 30) % 55]
+                      sa[i] = i32(sa[i] - sa[1 + (i + 30) % 55])
                       if sa[i] < 0:
-                          sa[i] += MBIG
+                          sa[i] = i32(sa[i] + MBIG)
               return sa
 
-          def sa_next(sa, inext, inextp):
-              inext += 1
-              if inext >= 56:
-                  inext = 1
-              inextp += 1
-              if inextp >= 56:
-                  inextp = 1
-              ret = sa[inext] - sa[inextp]
-              if ret == MBIG:
-                  ret -= 1
-              if ret < 0:
-                  ret += MBIG
-              sa[inext] = ret
-              return ret, inext, inextp
-
           ARRS = [parse(h) for h in HEXES]
-          for i, a in enumerate(ARRS):
-              print("arr%d len=%d  first=%s" % (i, len(a), [hex(x) for x in a[:4]]))
 
           def match(arr, sa):
               n = min(len(arr), 10)
@@ -73,43 +62,73 @@ jobs:
                       return shift
               return None
 
-          print("== brute force seeds 0..120000 and -1..-120000 ==")
-          found = []
-          for seed in list(range(0, 120000)) + list(range(-1, -120000, -1)):
+          def try_seed(name, seed, i):
               sa = dotnet_sa(seed)
-              for i, arr in enumerate(ARRS):
-                  s = match(arr, sa)
-                  if s is not None:
-                      found.append((i, seed, s))
-                      print("MATCH arr%d seed=%d shift=%d" % (i, seed, s))
-          print("brute hits:", len(found))
+              s = match(ARRS[i], sa)
+              if s is not None:
+                  print("MATCH  %-22s arr%d seed=%d (%#x) shift=%d" % (name, i, i32(seed), i32(seed) & 0xFFFFFFFF, s))
+                  return True
+              return False
 
-          print("== special seeds ==")
-          S = 18446744072600298928
-          SPECIAL = {
-              "S&32": S & 0xFFFFFFFF, "S>>32": S >> 32,
-              "k0": 203, "k1": 160, "k2": 113,
-              "st0": 84, "st1": 86, "st2": 88,
-              "st0*2": 168, "st0/2": 42,
-          }
-          for nm, v in SPECIAL.items():
-              sa = dotnet_sa(v & 0xFFFFFFFF)
-              for i, arr in enumerate(ARRS):
-                  s = match(arr, sa)
-                  if s is not None:
-                      print("MATCH %s=%d arr%d shift=%d" % (nm, v, i, s))
+          print("== candidate seeds (int32-correct) ==")
+          hits = 0
+          for i in range(3):
+              k = KS[i]
+              st = STS[i]
+              s64 = S ^ k
+              cand = {
+                  "st": st, "k": k, "st*2": st * 2, "st//2": st // 2,
+                  "S_low": S & 0xFFFFFFFF, "S_high": (S >> 32) & 0xFFFFFFFF,
+                  "Sx_low": s64 & 0xFFFFFFFF, "Sx_high": (s64 >> 32) & 0xFFFFFFFF,
+                  "S_low^S_high": (S ^ (S >> 32)) & 0xFFFFFFFF,
+                  "Sx_low^Sx_high": (s64 ^ (s64 >> 32)) & 0xFFFFFFFF,
+                  "S_low+st": (S + st) & 0xFFFFFFFF,
+                  "S_low*st": ((S & 0xFFFFFFFF) * st) & 0xFFFFFFFF,
+                  "S_low^st": ((S & 0xFFFFFFFF) ^ st) & 0xFFFFFFFF,
+                  "k*S_low": (k * (S & 0xFFFFFFFF)) & 0xFFFFFFFF,
+                  "st*0x9E3779B1": (st * 0x9E3779B1) & 0xFFFFFFFF,
+                  "st*0x1D0A0F6E": (st * 0x1D0A0F6E) & 0xFFFFFFFF,
+                  "k*0x9E3779B1": (k * 0x9E3779B1) & 0xFFFFFFFF,
+              }
+              for nm, v in cand.items():
+                  if try_seed(nm, v, i):
+                      hits += 1
+          print("candidate hits:", hits)
 
-          print("== if a seed matched, print its draws ==")
-          for (i, seed, shift) in found[:4]:
+          print("== brute force seeds 0..300000, -1..-300000 ==")
+          bf = 0
+          for seed in list(range(0, 300000)) + list(range(-1, -300000, -1)):
               sa = dotnet_sa(seed)
-              x, p = 0, 21
-              vals = []
-              for _ in range(6):
-                  v, x, p = sa_next(sa, x, p)
-                  vals.append(v)
-              print("seed", seed, "draws", vals)
-              print("  bytes", [v & 0xFF for v in vals], "want k =", KS[i])
+              for i in range(3):
+                  if match(ARRS[i], sa) is not None:
+                      print("BF MATCH arr%d seed=%d" % (i, seed))
+                      bf += 1
+          print("bf hits:", bf)
 
+          print("== brute force mj over low range (mj = 161803398 - |seed|) ==")
+          lo = 0
+          for sub in range(0, 2000000):
+              mj = i32(MSEED - sub)
+              sa = [0] * 56
+              sa[55] = mj
+              mk = 1
+              for i in range(1, 55):
+                  ii = (21 * i) % 55
+                  sa[ii] = mk
+                  mk = i32(mj - mk)
+                  if mk < 0:
+                      mk = i32(mk + MBIG)
+                  mj = sa[ii]
+              for _ in range(1, 5):
+                  for i in range(1, 56):
+                      sa[i] = i32(sa[i] - sa[1 + (i + 30) % 55])
+                      if sa[i] < 0:
+                          sa[i] = i32(sa[i] + MBIG)
+              for i in range(3):
+                  if match(ARRS[i], sa) is not None:
+                      print("MJ MATCH arr%d sub=%d" % (i, sub))
+                      lo += 1
+          print("mj hits:", lo)
           print("DONE")
           PY
-          python3 sa.py
+          python3 sa2.py
