@@ -299,10 +299,6 @@ static void installHooks(void) {
 }
 
 static void scanAll(void) {
-    Dl_info di;
-    if (dladdr((void *)&scanAll, &di) && di.dli_fbase) {
-        /* our own base; UnityFramework found via dyld */
-    }
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *nm = _dyld_get_image_name(i);
@@ -319,6 +315,8 @@ static void scanAll(void) {
 }
 
 #pragma mark - network proxy
+
+static IMP o_sess;
 
 @interface MMProxy : NSObject
 @property (nonatomic, strong) id target;
@@ -596,7 +594,7 @@ static BOOL isInterestingHost(NSString *h) {
     return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
 }
 
-static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
+static IMP o_ch, o_del, o_plain, o_url_ch, o_url, o_up_ch, o_up;
 
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     NSString *h = req.URL.host ?: @"";
