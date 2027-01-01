@@ -5,24 +5,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: dotnetrandom2
+      - name: solve
         run: |
-          cat > sa2.py <<'PY'
+          cat > solve.py <<'PY'
           MBIG = 2147483647
           MSEED = 161803398
-          S = 18446744072600298928
-          KS = [203, 160, 113]
-          STS = [84, 86, 88]
 
           HEXES = [
               "7820820c01000000000000000000000000000000000000003800000000000000000000007cafdd583b0947367e367758a1a9397353ecdd2788359638d9ee29212e448c16a942ae2fff863275c6d5c53581669555ea2c075a11f5c13e680a7669",
               "7820820c01000000000000000000000000000000000000003800000000000000000000002032b62ff725d24b582d8852d2fc3d6fcba9506cf4c1686b708b7f4c21f987549aacda214119251fb71c4344fd84b75d6bd6cc19b41543580408a663",
               "7820820c01000000000000000000000000000000000000003800000000000000000000006962cd2dc668b77350b3fb6b48be137df424f00fa9f0ad69e01b8e5d2cc1c66b0ec3775b72f78a5986117b64af8d75448919726c9b97f0256373bc46",
           ]
-
-          def i32(x):
-              x &= 0xFFFFFFFF
-              return x - 0x100000000 if x & 0x80000000 else x
+          KS = [203, 160, 113]
+          STS = [84, 86, 88]
 
           def parse(hexs):
               b = bytes.fromhex(hexs)
@@ -32,103 +27,57 @@ jobs:
                       return [int.from_bytes(d[j:j + 4], "little") for j in range(0, len(d) - 3, 4)]
               return []
 
-          def dotnet_sa(seed):
-              seed = i32(seed)
-              sub = 2147483647 if seed == -2147483648 else abs(seed)
-              mj = i32(MSEED - sub)
+          def build(mj0):
               sa = [0] * 56
-              sa[55] = mj
+              sa[55] = mj0
+              mj = mj0
               mk = 1
               for i in range(1, 55):
                   ii = (21 * i) % 55
                   sa[ii] = mk
-                  mk = i32(mj - mk)
+                  mk = mj - mk
                   if mk < 0:
-                      mk = i32(mk + MBIG)
+                      mk += MBIG
                   mj = sa[ii]
               for _ in range(1, 5):
                   for i in range(1, 56):
-                      sa[i] = i32(sa[i] - sa[1 + (i + 30) % 55])
+                      sa[i] -= sa[1 + (i + 30) % 55]
                       if sa[i] < 0:
-                          sa[i] = i32(sa[i] + MBIG)
+                          sa[i] += MBIG
               return sa
 
           ARRS = [parse(h) for h in HEXES]
+          b0 = build(0)
+          b1 = build(1)
+          A = [(b1[i] - b0[i]) % MBIG for i in range(56)]
+          B = b0
 
-          def match(arr, sa):
-              n = min(len(arr), 10)
-              for shift in (0, 1, 2):
-                  if all(arr[i] == sa[i + shift] for i in range(n)):
-                      return shift
-              return None
+          print("affine check: build(2) == A*2+B ?")
+          b2 = build(2)
+          print("  ", all(b2[i] == (A[i] * 2 + B[i]) % MBIG for i in range(56)))
 
-          def try_seed(name, seed, i):
-              sa = dotnet_sa(seed)
-              s = match(ARRS[i], sa)
-              if s is not None:
-                  print("MATCH  %-22s arr%d seed=%d (%#x) shift=%d" % (name, i, i32(seed), i32(seed) & 0xFFFFFFFF, s))
-                  return True
-              return False
-
-          print("== candidate seeds (int32-correct) ==")
-          hits = 0
-          for i in range(3):
-              k = KS[i]
-              st = STS[i]
-              s64 = S ^ k
-              cand = {
-                  "st": st, "k": k, "st*2": st * 2, "st//2": st // 2,
-                  "S_low": S & 0xFFFFFFFF, "S_high": (S >> 32) & 0xFFFFFFFF,
-                  "Sx_low": s64 & 0xFFFFFFFF, "Sx_high": (s64 >> 32) & 0xFFFFFFFF,
-                  "S_low^S_high": (S ^ (S >> 32)) & 0xFFFFFFFF,
-                  "Sx_low^Sx_high": (s64 ^ (s64 >> 32)) & 0xFFFFFFFF,
-                  "S_low+st": (S + st) & 0xFFFFFFFF,
-                  "S_low*st": ((S & 0xFFFFFFFF) * st) & 0xFFFFFFFF,
-                  "S_low^st": ((S & 0xFFFFFFFF) ^ st) & 0xFFFFFFFF,
-                  "k*S_low": (k * (S & 0xFFFFFFFF)) & 0xFFFFFFFF,
-                  "st*0x9E3779B1": (st * 0x9E3779B1) & 0xFFFFFFFF,
-                  "st*0x1D0A0F6E": (st * 0x1D0A0F6E) & 0xFFFFFFFF,
-                  "k*0x9E3779B1": (k * 0x9E3779B1) & 0xFFFFFFFF,
-              }
-              for nm, v in cand.items():
-                  if try_seed(nm, v, i):
-                      hits += 1
-          print("candidate hits:", hits)
-
-          print("== brute force seeds 0..300000, -1..-300000 ==")
-          bf = 0
-          for seed in list(range(0, 300000)) + list(range(-1, -300000, -1)):
-              sa = dotnet_sa(seed)
-              for i in range(3):
-                  if match(ARRS[i], sa) is not None:
-                      print("BF MATCH arr%d seed=%d" % (i, seed))
-                      bf += 1
-          print("bf hits:", bf)
-
-          print("== brute force mj over low range (mj = 161803398 - |seed|) ==")
-          lo = 0
-          for sub in range(0, 2000000):
-              mj = i32(MSEED - sub)
-              sa = [0] * 56
-              sa[55] = mj
-              mk = 1
-              for i in range(1, 55):
-                  ii = (21 * i) % 55
-                  sa[ii] = mk
-                  mk = i32(mj - mk)
-                  if mk < 0:
-                      mk = i32(mk + MBIG)
-                  mj = sa[ii]
-              for _ in range(1, 5):
-                  for i in range(1, 56):
-                      sa[i] = i32(sa[i] - sa[1 + (i + 30) % 55])
-                      if sa[i] < 0:
-                          sa[i] = i32(sa[i] + MBIG)
-              for i in range(3):
-                  if match(ARRS[i], sa) is not None:
-                      print("MJ MATCH arr%d sub=%d" % (i, sub))
-                      lo += 1
-          print("mj hits:", lo)
+          for idx, arr in enumerate(ARRS):
+              print("=== arr%d  (st=%d k=%d) ===" % (idx, STS[idx], KS[idx]))
+              solved = None
+              for j in range(1, 16):
+                  aj = A[j]
+                  if aj == 0:
+                      continue
+                  mj = ((arr[j] - B[j]) % MBIG) * pow(aj, -1, MBIG) % MBIG
+                  sa = build(mj)
+                  ok = all(sa[i] == arr[i] for i in range(1, 16))
+                  if ok:
+                      solved = mj
+                      break
+              if solved is None:
+                  print("  no mj satisfies all 15 elements")
+              else:
+                  seed_abs = MSEED - solved
+                  print("  mj      = %d" % solved)
+                  print("  |seed|  = %d  (0x%08x)" % (seed_abs, seed_abs & 0xFFFFFFFF))
+                  print("  seed    = +%d / -%d" % (seed_abs, seed_abs))
+                  print("  st=%d  k=%d  diff=%d  xor=%d" % (
+                      STS[idx], KS[idx], seed_abs - STS[idx], seed_abs ^ STS[idx]))
           print("DONE")
           PY
-          python3 sa2.py
+          python3 solve.py
