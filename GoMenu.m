@@ -143,6 +143,15 @@ static BOOL isCodePtr(uint64_t v) {
     return YES;
 }
 
+static BOOL looksLikeClass(uint64_t cp) {
+    int n = 0;
+    for (uint64_t o = 0x100; o < 0x400; o += 8) {
+        uint64_t v = 0;
+        if (readMem(cp + o, &v, 8) && isCodePtr(v)) n++;
+    }
+    return n >= 2;
+}
+
 static NSString *il2str(void *p) {
     if (!p) return @"?";
     int32_t len = 0;
@@ -485,6 +494,7 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
 }
 
 static void checkClass(uint64_t cp) {
+    if (!looksLikeClass(cp)) return;
     char nm[64]; nm[0] = 0;
     char ns[128]; ns[0] = 0;
     uint64_t np = 0, nsp = 0;
@@ -553,6 +563,7 @@ static void installHooks(void) {
 
     for (int j = 0; j < gClsCnt; j++) {
         uint64_t cp = gCls[j];
+        if (!looksLikeClass(cp)) continue;
         char nm[64]; nm[0] = 0;
         uint64_t np = 0;
         readMem(cp + 0x10, &np, 8);
@@ -898,7 +909,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE86 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE87 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
