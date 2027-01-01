@@ -23,14 +23,17 @@ jobs:
           dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out 2>&1 | tail -3 || true
           ls -la dumper/dump.cs
 
-      - name: disasm5
+      - name: callers
         run: |
           pip install capstone --quiet
           python3 - <<'PY'
-          import os, struct
+          import os, struct, glob
           import capstone
 
           BIN = os.environ.get("BIN")
+          D = glob.glob("**/dump.cs", recursive=True)[0]
+          txt = open(D, encoding="utf-8", errors="ignore").read()
+
           d = open(BIN, "rb").read()
           magic = struct.unpack_from("<I", d, 0)[0]
           base = 0
@@ -61,16 +64,30 @@ jobs:
               return None
           md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
 
-          def dis(a, n, label):
-              o = off(a)
-              print("\n=== %s @ %#x ===" % (label, a))
-              if o is None:
-                  print("  no offset"); return
-              for ins in md.disasm(d[o:o+n], a):
-                  print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
+          def callers(tgt):
+              out = []
+              for nm, vm, vs, fo, fs in segs:
+                  if nm != "__TEXT": continue
+                  blob = d[fo:fo+fs]
+                  for i in range(0, len(blob)-4, 4):
+                      w = struct.unpack_from("<I", blob, i)[0]
+                      if (w & 0xFC000000) != 0x94000000: continue
+                      imm = w & 0x03FFFFFF
+                      if imm & 0x02000000: imm -= 0x04000000
+                      if vm + i + imm*4 == tgt:
+                          out.append(vm + i)
+              return out
 
-          dis(0x267a634, 0x200, "CappedDecorator .ctor(state,cap,offset) FULL")
-          dis(0x267be8c, 0x180, "GetCappedRandomForContextWithOffset")
-          dis(0x267b414, 0x300, "RandomStateDecorator .ctor(state,offset) FULL")
+          for label, tgt in (("GetCappedRandomForContextWithOffset", 0x267be8c),
+                             ("GetCappedRandomForContext", 0x267bd58),
+                             ("GetRandomForContextWithOffset", 0x267bc24)):
+              hits = callers(tgt)
+              print("\n### %s (%#x) callers: %d" % (label, tgt, len(hits)))
+              for h in hits[:10]:
+                  o = off(h - 0x60)
+                  print("--- around", hex(h), "---")
+                  if o is None: continue
+                  for ins in md.disasm(d[o:o+0xD0], h - 0x60):
+                      print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
           print("DONE")
           PY
