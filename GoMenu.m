@@ -4,6 +4,8 @@
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <mach/vm_region.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <time.h>
 #import <string.h>
 #import <stdio.h>
@@ -33,6 +35,7 @@ static int gPredA = 0, gPredB = 0;
 
 static uint64_t gUBase = 0;
 static uint32_t gConstC = 362436, gConstI = 15;
+static BOOL gConstFromMem = NO;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -215,110 +218,18 @@ static BOOL classNameOf(uint64_t klass, char *out, size_t n) {
     return out[0] != 0;
 }
 
-#pragma mark - ctor constant
+#pragma mark - pattern scan
 
-static void readCtorConst(void) {
-    @try {
-        void *sym = dlsym(RTLD_DEFAULT, "il2cpp_init");
-        if (!sym) sym = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-        if (!sym) sym = dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
-        if (!sym) sym = dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
-        if (!sym) { logLine(@"NO il2cpp sym"); return; }
-        Dl_info di;
-        if (!dladdr(sym, &di) || !di.dli_fbase) { logLine(@"dladdr fail"); return; }
-        gUBase = (uint64_t)di.dli_fbase;
-        logLine([NSString stringWithFormat:@"BASE %llx", gUBase]);
-        uint8_t code[16];
-        if (readMem(gUBase + 0x2679110ULL, code, 16))
-            logLine([NSString stringWithFormat:@"CMWCCODE %@", hexOf(code, 16)]);
-        else
-            logLine(@"CMWCCODE read fail");
-        uint32_t cv[2] = {0, 0};
-        if (readMem(gUBase + 0x6451620ULL, cv, 8)) {
-            gConstC = cv[0];
-            gConstI = cv[1];
-            logLine([NSString stringWithFormat:@"CONST c=%u i=%u", gConstC, gConstI]);
-        } else {
-            logLine(@"CONST read fail");
-        }
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"CONST exc %@", e.reason]);
-    }
-}
-
-#pragma mark - CMWC
-
-static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx) {
-    uint32_t i = (*idx + 1) & 15;
-    uint64_t t = (uint64_t)Q[i] * 0x1d0a0f6eULL + (uint64_t)(*c);
-    uint32_t cn = (uint32_t)(t >> 32);
-    uint32_t x = (uint32_t)(t & 0xFFFFFFFFu) + cn;
-    if (cn > x) { cn++; x++; }
-    Q[i] = 0xFFFFFFFEu - x;
-    *c = cn;
-    *idx = i;
-}
-
-static void runStream(uint64_t seed, uint32_t c0, uint32_t i0, uint32_t *out, int n) {
-    uint32_t Q[16];
-    memset(Q, 0, sizeof(Q));
-    uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
-    for (int i = 0; i < 16; i++) {
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
-        Q[i] = s;
-    }
-    uint32_t hi = (uint32_t)(seed >> 32), lo = (uint32_t)(seed & 0xFFFFFFFFu);
-    Q[15] = hi ^ lo;
-    uint32_t c = c0, idx = i0;
-    for (int i = 0; i < n; i++) {
-        cmwcStep(Q, &c, &idx);
-        out[i] = Q[idx];
-    }
-}
-
-static void logSims(void) {
-    uint64_t eff = gRSSeed ^ (uint64_t)gRSIter;
-    long long st = gRSState;
-    logLine([NSString stringWithFormat:@"RS obj=%llx state=%lld seed=%llu iter=%lld eff=%llu c=%u i=%u",
-             gRSObj, st, gRSSeed, gRSIter, eff, gConstC, gConstI]);
-    if (st < 0 || st > 2000000) { logLine(@"SIM state out of range"); return; }
-    int n = (int)st + 6;
-    uint32_t *vals = malloc(sizeof(uint32_t) * n);
-    if (!vals) return;
-    runStream(eff, gConstC, gConstI, vals, n);
-    int d1 = 1 + (int)(((uint64_t)vals[st] * 6) >> 32);
-    int d2 = 1 + (int)(((uint64_t)vals[st + 1] * 6) >> 32);
-    NSMutableString *sv = [NSMutableString string];
-    for (int k = (int)st - 2; k <= (int)st + 5; k++)
-        if (k >= 0 && k < n) [sv appendFormat:@"%08x ", vals[k]];
-    logLine([NSString stringWithFormat:@"SIM st=%lld dice=%d,%d vals=%s", st, d1, d2, sv.UTF8String]);
-    gNextA = d1; gNextB = d2; gPredA = d1; gPredB = d2;
-    free(vals);
-    refreshPrediction();
-}
-
-static BOOL readRS(void) {
-    if (!gRSObj) return NO;
-    long long st = 0, it = 0;
-    unsigned long long sd = 0;
-    if (!readMem(gRSObj + 0x18, &st, 8)) return NO;
-    if (!readMem(gRSObj + 0x20, &sd, 8)) return NO;
-    if (!readMem(gRSObj + 0x28, &it, 8)) return NO;
-    if (st < 0 || st > 100000000LL) return NO;
-    if (sd == 0) return NO;
-    if (it < 0 || it > 1000000LL) return NO;
-    gRSState = st; gRSSeed = sd; gRSIter = it;
-    return YES;
-}
-
-#pragma mark - memory scan
-
-static uint64_t gU16Objs[16];
-static int gU16Cnt;
-static uint64_t gRSObjs[32];
-static int gRSObjCnt;
+static uint64_t gCodeHits[8];
+static int gCodeCnt;
+static uint64_t gMulHits[8];
+static int gMulCnt;
+static uint64_t gPRClass[8];
+static int gPRClassCnt;
+static uint64_t gPRInst[16];
+static int gPRInstCnt;
+static uint64_t gPRStr[8];
+static int gPRStrCnt;
 static unsigned long long gPassBytes;
 
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
@@ -352,55 +263,79 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
     gPassBytes = scanned;
 }
 
-static void cbU16(uint8_t *base, size_t len, uint64_t ra) {
-    static const uint8_t pat[18] = {'D',0,'I',0,'C',0,'E',0,'_',0,'R',0,'O',0,'L',0,'L',0};
-    for (size_t i = 0; i + 24 < len; i++) {
-        if (base[i] != 'D' || base[i + 1] != 0) continue;
-        if (memcmp(base + i, pat, 18) != 0) continue;
-        uint64_t hit = ra + i;
-        uint64_t obj = hit - 0x14;
-        int32_t ln = 0;
-        if (!(readMem(obj + 0x10, &ln, 4) && ln == 9)) {
-            uint64_t alt = hit - 0x10;
-            if (readMem(alt + 0x10, &ln, 4) && ln == 9) obj = alt;
-            else continue;
+static void cbCode(uint8_t *base, size_t len, uint64_t ra) {
+    static const uint8_t p1[8] = {0xCB,0xED,0x81,0x52,0x4B,0xA1,0xA3,0x72};
+    static const uint8_t p2[8] = {0xCC,0xED,0x81,0x52,0x4C,0xA1,0xA3,0x72};
+    static const uint8_t mp[4] = {0x6E,0x0F,0x0A,0x1D};
+    for (size_t i = 0; i + 8 < len; i++) {
+        if (base[i] == 0xCB && memcmp(base + i, p1, 8) == 0) {
+            if (gCodeCnt < 8) {
+                gCodeHits[gCodeCnt++] = ra + i;
+                logLine([NSString stringWithFormat:@"CODE1 addr=%llx", ra + i]);
+            }
+        } else if (base[i] == 0xCC && memcmp(base + i, p2, 8) == 0) {
+            if (gCodeCnt < 8) {
+                gCodeHits[gCodeCnt++] = ra + i;
+                logLine([NSString stringWithFormat:@"CODE2 addr=%llx", ra + i]);
+            }
         }
-        int dup = 0;
-        for (int j = 0; j < gU16Cnt; j++) if (gU16Objs[j] == obj) dup = 1;
-        if (dup) continue;
-        if (gU16Cnt >= 16) continue;
-        gU16Objs[gU16Cnt++] = obj;
+        if (base[i] == 0x6E && memcmp(base + i, mp, 4) == 0) {
+            if (gMulCnt < 8) {
+                gMulHits[gMulCnt++] = ra + i;
+                logLine([NSString stringWithFormat:@"MUL addr=%llx", ra + i]);
+            }
+        }
     }
 }
 
-static void cbRef(uint8_t *base, size_t len, uint64_t ra) {
+static void cbPRStr(uint8_t *base, size_t len, uint64_t ra) {
+    const char *nd = "PseudoRandom";
+    size_t nl = 12;
+    for (size_t i = 0; i + nl < len; i++) {
+        if (base[i] != 'P') continue;
+        if (memcmp(base + i, nd, nl) != 0) continue;
+        if (base[i + nl] != 0) continue;
+        if (gPRStrCnt >= 8) continue;
+        uint64_t a = ra + i;
+        int dup = 0;
+        for (int j = 0; j < gPRStrCnt; j++) if (gPRStr[j] == a) dup = 1;
+        if (dup) continue;
+        gPRStr[gPRStrCnt++] = a;
+        logLine([NSString stringWithFormat:@"PRSTR addr=%llx", a]);
+    }
+}
+
+static void cbPRCls(uint8_t *base, size_t len, uint64_t ra) {
     for (size_t off = 0; off + 8 <= len; off += 8) {
         uint64_t v;
         memcpy(&v, base + off, 8);
         if (v < 0x10000ULL) continue;
-        for (int j = 0; j < gU16Cnt; j++) {
-            if (v != gU16Objs[j]) continue;
-            if (gRSObjCnt >= 32) continue;
-            uint64_t loc = ra + off;
+        for (int j = 0; j < gPRStrCnt; j++) {
+            if (v != gPRStr[j]) continue;
+            if (gPRClassCnt >= 8) continue;
+            uint64_t cp = ra + off - 0x10;
             int dup = 0;
-            for (int k = 0; k < gRSObjCnt; k++) if (gRSObjs[k] == loc) dup = 1;
+            for (int k = 0; k < gPRClassCnt; k++) if (gPRClass[k] == cp) dup = 1;
             if (dup) continue;
-            gRSObjs[gRSObjCnt++] = loc;
-            uint64_t obj = loc - 0x10;
-            uint64_t klass = 0;
-            long long st = 0, it = 0;
-            unsigned long long sd = 0;
-            if (!readMem(obj, &klass, 8)) continue;
             char cn[64]; cn[0] = 0;
-            classNameOf(klass, cn, sizeof(cn));
-            if (!readMem(obj + 0x18, &st, 8)) st = -1;
-            if (!readMem(obj + 0x20, &sd, 8)) sd = 0;
-            if (!readMem(obj + 0x28, &it, 8)) it = -1;
-            logLine([NSString stringWithFormat:@"RS obj=%llx cls=%s state=%lld seed=%llu iter=%lld",
-                     obj, cn, st, sd, it]);
-            if (gRSObj == 0 && st >= 0 && st < 100000000LL && sd != 0 && it >= 0 && it < 1000000LL) {
-                gRSObj = obj;
-            }
+            classNameOf(cp, cn, sizeof(cn));
+            gPRClass[gPRClassCnt++] = cp;
+            logLine([NSString stringWithFormat:@"PRCLS ptr=%llx name=%s", cp, cn]);
+        }
+    }
+}
+
+static void cbPRObj(uint8_t *base, size_t len, uint64_t ra) {
+    for (size_t off = 0; off + 0x40 <= len; off += 8) {
+        uint64_t v;
+        memcpy(&v, base + off, 8);
+        if (v < 0x10000ULL) continue;
+        for (int j = 0; j < gPRClassCnt; j++) {
+            if (v != gPRClass[j]) continue;
+            if (gPRInstCnt >= 16) continue;
+            gPRInst[gPRInstCnt++] = ra + off;
+            logLine([NSString stringWithFormat:@"PROBJ #%d addr=%llx %@",
+                     gPRInstCnt, ra + off, hexOf(base + off, 0x40)]);
         }
     }
 }
@@ -409,35 +344,30 @@ static void scanForPR(void) {
     if (gScanBusy) { logLine(@"SCAN skipped busy"); return; }
     gScanBusy = 1;
     @try {
-        gU16Cnt = 0; gRSObjCnt = 0; gRSObj = 0;
+        gCodeCnt = 0; gMulCnt = 0; gPRClassCnt = 0; gPRInstCnt = 0; gPRStrCnt = 0;
         gScanInfo = @"scan";
         refreshPrediction();
-        walkRegions(cbU16, NO);
-        logLine([NSString stringWithFormat:@"U16PASS bytes=%llu objs=%d", gPassBytes, gU16Cnt]);
-        walkRegions(cbRef, NO);
-        logLine([NSString stringWithFormat:@"REFPASS bytes=%llu objs=%d", gPassBytes, gRSObjCnt]);
-        if (readRS()) {
-            logSims();
-            gScanInfo = @"ok";
-        } else {
-            gScanInfo = @"noRS";
-            logLine(@"NO RandomState found");
-        }
+
+        walkRegions(cbCode, NO);
+        logLine([NSString stringWithFormat:@"CODESCAN bytes=%llu code=%d mul=%d", gPassBytes, gCodeCnt, gMulCnt]);
+
+        walkRegions(cbPRStr, NO);
+        logLine([NSString stringWithFormat:@"STRSCAN bytes=%llu strs=%d", gPassBytes, gPRStrCnt]);
+
+        walkRegions(cbPRCls, NO);
+        logLine([NSString stringWithFormat:@"CLSSCAN bytes=%llu cls=%d", gPassBytes, gPRClassCnt]);
+
+        walkRegions(cbPRObj, YES);
+        logLine([NSString stringWithFormat:@"OBJSCAN bytes=%llu obj=%d", gPassBytes, gPRInstCnt]);
+
+        gScanInfo = [NSString stringWithFormat:@"code%d pr%d", gCodeCnt, gPRInstCnt];
+        logLine([NSString stringWithFormat:@"SCAN done code=%d mul=%d cls=%d obj=%d",
+                 gCodeCnt, gMulCnt, gPRClassCnt, gPRInstCnt]);
         refreshPrediction();
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"SCAN exc %@", e.reason]);
     }
     gScanBusy = 0;
-}
-
-static void refreshRS(void) {
-    @try {
-        if (!gRSObj) { scanForPR(); return; }
-        if (!readRS()) { logLine(@"RS read fail -> rescan"); gRSObj = 0; scanForPR(); return; }
-        logSims();
-    } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"RS exc %@", e.reason]);
-    }
 }
 
 #pragma mark - pref watcher
@@ -502,9 +432,6 @@ static void pollCa(void) {
             if (scanDice((const uint8_t *)dec.bytes + off, dec.length - (NSUInteger)off, 0, &d1, &d2)) {
                 NSString *pair = [NSString stringWithFormat:@"%d,%d", d1, d2];
                 logLine([NSString stringWithFormat:@"DICE %@ %@", n, pair]);
-                logLine([NSString stringWithFormat:@"CHK pred=%d,%d real=%d,%d %@",
-                         gPredA, gPredB, d1, d2,
-                         (gPredA == d1 && gPredB == d2) ? @"MATCH" : @"MISS"]);
                 if (gRollCount >= 1) {
                     while ((int)gTable.count < gRollCount) [gTable addObject:@"?"];
                     gTable[gRollCount - 1] = pair;
@@ -512,8 +439,8 @@ static void pollCa(void) {
                     [[NSUserDefaults standardUserDefaults] synchronize];
                     logLine([NSString stringWithFormat:@"LEARN #%d = %@", gRollCount, pair]);
                 }
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                               dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
+                gNextA = 0; gNextB = 0;
+                refreshPrediction();
             }
         }
         for (NSString *n in gSeenCa.allObjects) {
@@ -671,7 +598,6 @@ static void installNetHooks(void) {
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN tapped");
     updateLabel(@"SCANNING");
-    gRSObj = 0;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
 @end
@@ -758,8 +684,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE34 ===", (long)time(NULL)]);
-    readCtorConst();
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE36 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
