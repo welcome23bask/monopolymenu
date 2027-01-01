@@ -5,90 +5,56 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: search
+      - name: brute
         run: |
-          python3 - <<'EOF'
-          MASK = 0xFFFFFFFF
-          S = 18446744072600298928
-          I = 1
-          WANT = [4,5,4,3]
+          cat > s.c <<'EOF'
+          #include <stdio.h>
+          #include <stdint.h>
 
-          def xs32(s):
-              s ^= (s << 13) & MASK
-              s ^= (s >> 17)
-              s ^= (s << 5) & MASK
-              return s & MASK
+          #define MULT 0x1d0a0f6eU
 
-          def gen(seed, n, iters=16, q15=0, c0=362436, i0=15, mode=0):
-              Q = [0]*16
-              s = seed & MASK
-              for k in range(iters):
-                  s = xs32(s)
-                  Q[k] = s
-              hi = (seed >> 32) & MASK
-              lo = seed & MASK
-              if q15 == 0:
-                  Q[15] = hi ^ lo
-              elif q15 == 1:
-                  Q[15] ^= (hi ^ lo)
-              c = c0
-              i = i0
-              out = []
-              for _ in range(n):
-                  i = (i + 1) & 15
-                  t = Q[i] * 0x1d0a0f6e + c
-                  c = (t >> 32) & MASK
-                  x = ((t & MASK) + c) & MASK
-                  if c > x:
-                      c = (c + 1) & MASK
-                      x = (x + 1) & MASK
-                  Q[i] = (0xFFFFFFFE - x) & MASK
-                  v = Q[i]
-                  if mode == 0:
-                      out.append(1 + ((v * 6) >> 32))
-                  elif mode == 1:
-                      out.append((v % 6) + 1)
-                  else:
-                      out.append(1 + (v >> 29))
-              return out
+          static const int W[8] = {4,5,4,3,6,6,5,2};
 
-          seeds = {
-              "S^1": S ^ 1,
-              "S": S,
-              "S+1": S + 1,
-              "S-1": S - 1,
-              "hi^lo": (S >> 32) ^ (S & MASK),
-              "lo": S & MASK,
-              "hi": (S >> 32) & MASK,
+          static int gen(uint64_t seed, int *d, int n) {
+              uint32_t Q[16];
+              uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
+              for (int i = 0; i < 16; i++) {
+                  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                  Q[i] = s;
+              }
+              Q[15] = (uint32_t)((seed >> 32) ^ (seed & 0xFFFFFFFFu));
+              uint32_t c = 362436, idx = 15;
+              for (int k = 0; k < n; k++) {
+                  idx = (idx + 1) & 15;
+                  uint64_t t = (uint64_t)Q[idx] * MULT + c;
+                  c = (uint32_t)(t >> 32);
+                  uint32_t x = (uint32_t)t + c;
+                  if (c > x) { c++; x++; }
+                  Q[idx] = 0xFFFFFFFEu - x;
+                  d[k] = 1 + (int)(((uint64_t)Q[idx] * 6) >> 32);
+              }
+              return 0;
           }
 
-          print("=== exact index checks ===")
-          hits = 0
-          for nm, sd in seeds.items():
-              for iters in (15, 16):
-                  for q15 in (0, 1, 2):
-                      for i0 in (15, 0):
-                          for mode in (0, 1, 2):
-                              d = gen(sd, 120, iters, q15, 362436, i0, mode)
-                              if d[72:76] == WANT:
-                                  print("HIT72", nm, iters, q15, i0, mode)
-                                  hits += 1
-                              if d[74:78] == WANT:
-                                  print("HIT74", nm, iters, q15, i0, mode)
-                                  hits += 1
-          print("hits", hits)
-
-          print("=== anywhere in first 2000 ===")
-          for nm, sd in seeds.items():
-              for iters in (15, 16):
-                  for q15 in (0, 1, 2):
-                      for i0 in (15, 0):
-                          for mode in (0, 1, 2):
-                              d = gen(sd, 2000, iters, q15, 362436, i0, mode)
-                              for st in range(len(d) - 4):
-                                  if d[st:st+4] == WANT:
-                                      print("FOUND", nm, iters, q15, i0, mode, "at", st)
-          print("=== d[70:80] S^1 ===")
-          print(gen(S ^ 1, 100)[70:80])
-          print("DONE")
+          int main(void) {
+              uint64_t S = 18446744072600298928ULL;
+              int d[82];
+              for (uint64_t k = 0; k < (1ULL << 24); k++) {
+                  for (int mode = 0; mode < 2; mode++) {
+                      uint64_t seed = mode ? (S + k) : (S ^ k);
+                      gen(seed, d, 82);
+                      int ok72 = 1, ok74 = 1;
+                      for (int i = 0; i < 8; i++) {
+                          if (d[72 + i] != W[i]) ok72 = 0;
+                          if (d[74 + i] != W[i]) ok74 = 0;
+                      }
+                      if (ok72) printf("HIT72 mode=%d k=%llu seed=%llu\n", mode, (unsigned long long)k, (unsigned long long)seed);
+                      if (ok74) printf("HIT74 mode=%d k=%llu seed=%llu\n", mode, (unsigned long long)k, (unsigned long long)seed);
+                  }
+              }
+              printf("DONE\n");
+              return 0;
+          }
           EOF
+          gcc -O2 -o s s.c
+          ./s
