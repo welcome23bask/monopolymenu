@@ -179,7 +179,9 @@ static BOOL validSeed(uint64_t seed, const uint32_t *Q) {
 }
 
 static BOOL isDiceSeed(uint64_t seed) {
-    return (seed ^ gRSSeed) < (1ULL << 24);
+    uint64_t k = seed ^ gRSSeed;
+    if (k == 0) return NO;
+    return k < (1ULL << 24);
 }
 
 static void simulate(uint64_t seed, long long state, int *a, int *b) {
@@ -874,7 +876,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE66 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE67 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
