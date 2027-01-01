@@ -11,51 +11,90 @@ jobs:
           MASK = 0xFFFFFFFF
           S = 18446744072600298928
           I = 1
-          WANT_A = [6,2, 1,5, 4,5, 2,6, 2,6, 4,1]
-          WANT_B = [4,5, 4,3, 6,6, 5,2]
-          def xs(s):
+          WANT = [4,5,4,3,6,6,5,2]
+
+          def xs32(s):
               s ^= (s << 13) & MASK
               s ^= (s >> 17)
               s ^= (s << 5) & MASK
               return s & MASK
-          def build(seed):
+
+          def build(seed, iters, q15):
               Q = [0]*16
               s = seed & MASK
-              for i in range(16):
-                  s = xs(s)
+              for i in range(iters):
+                  s = xs32(s)
                   Q[i] = s
-              Q[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
-              return [Q, 362436, 15]
-          def cmwc(st):
-              Q, c, i = st
-              i = (i + 1) & 15
-              t = Q[i] * 0x1d0a0f6e + c
-              c = (t >> 32) & MASK
-              x = (t & MASK) + c
-              if c > x:
-                  c += 1
-                  x += 1
-              x &= MASK
-              c &= MASK
-              Q[i] = (0xFFFFFFFE - x) & MASK
-              return Q[i], [Q, c, i]
-          seeds = {"S^I": S ^ I, "S": S, "S+I": S + I, "hi^lo": (S >> 32) ^ (S & MASK)}
-          N = 400000
-          for sname, seed in seeds.items():
-              st = build(seed)
-              dice = []
-              for k in range(N):
-                  v, st = cmwc(st)
-                  dice.append(1 + ((v * 6) >> 32))
-              for name, W in (("A", WANT_A), ("B", WANT_B)):
-                  L = len(W)
-                  found = 0
-                  for start in range(N - L):
-                      if dice[start:start+L] == W:
-                          print("FOUND", sname, name, "at draw", start + 1)
-                          found += 1
-                          if found > 3:
-                              break
-              print("searched", sname)
+              hi = (seed >> 32) & MASK
+              lo = seed & MASK
+              if q15 == 0:
+                  Q[15] = hi ^ lo
+              elif q15 == 1:
+                  Q[15] ^= (hi ^ lo)
+              return Q
+
+          def gen(seed, n, iters, q15, c0, i0, outmode):
+              Q = build(seed, iters, q15)
+              c = c0
+              i = i0
+              out = []
+              for _ in range(n):
+                  i = (i + 1) & 15
+                  t = Q[i] * 0x1d0a0f6e + c
+                  c = (t >> 32) & MASK
+                  x = (t & MASK) + c
+                  if c > x:
+                      c += 1
+                      x += 1
+                  Q[i] = (0xFFFFFFFE - x) & MASK
+                  v = Q[i]
+                  if outmode == 0:
+                      d = 1 + ((v * 6) >> 32)
+                  elif outmode == 1:
+                      d = (v % 6) + 1
+                  else:
+                      d = 1 + (v >> 29)
+                  out.append(d)
+              return out
+
+          seeds = {"S^I": S ^ I, "S": S, "S+I": S + I,
+                   "hi^lo": (S >> 32) ^ (S & MASK), "S^2": S ^ 2}
+
+          print("=== direct dice[72:80] == WANT ===")
+          hits = 0
+          for sn, sd in seeds.items():
+              for iters in (15, 16):
+                  for q15 in (0, 1, 2):
+                      for c0 in (362436, 0, 1):
+                          for i0 in (15, 0):
+                              for om in (0, 1, 2):
+                                  d = gen(sd, 120, iters, q15, c0, i0, om)
+                                  if d[72:80] == WANT:
+                                      print("HIT72", sn, iters, q15, c0, i0, om)
+                                      hits += 1
+          print("hits72", hits)
+
+          print("=== WANT anywhere in first 600 ===")
+          for sn, sd in seeds.items():
+              for iters in (15, 16):
+                  for q15 in (0, 1, 2):
+                      for c0 in (362436, 0):
+                          for i0 in (15, 0):
+                              for om in (0, 1, 2):
+                                  d = gen(sd, 600, iters, q15, c0, i0, om)
+                                  for st in range(600 - 8):
+                                      if d[st:st+8] == WANT:
+                                          print("FOUND", sn, iters, q15, c0, i0, om, "at", st)
+
+          print("=== long search 1M ===")
+          for sn, sd in (("S^I", S ^ I), ("S", S), ("hi^lo", (S >> 32) ^ (S & MASK))):
+              d = gen(sd, 1000000, 16, 0, 362436, 15, 0)
+              for st in range(len(d) - 8):
+                  if d[st:st+8] == WANT:
+                      print("LONG", sn, st)
+
+          print("=== neighborhood standard ===")
+          d = gen(S ^ I, 100, 16, 0, 362436, 15, 0)
+          print("d70-90", d[70:90])
           print("DONE")
           EOF
