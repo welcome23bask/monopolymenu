@@ -25,7 +25,7 @@ static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
 
-static char gQ[16][512];
+static char gQ[32][512];
 static volatile int gQH = 0, gQT = 0;
 
 static uint64_t gBestRS = 0;
@@ -214,7 +214,7 @@ static void simulate(uint64_t seed, long long state, int *a, int *b) {
 
 static void queueLine(const char *s, int len) {
     if (len > 500) len = 500;
-    int next = (gQT + 1) & 15;
+    int next = (gQT + 1) & 31;
     if (next == gQH) return;
     memcpy(gQ[gQT], s, len);
     gQ[gQT][len] = 0;
@@ -271,6 +271,49 @@ static void captureSeed(void *self) {
         }
     }
 
+    /* STATE77: follow the +0x18 pointer — the object the seed came from */
+    {
+        uint64_t p18 = 0;
+        if (readMem(a + 0x18, &p18, 8) && p18 > 0x10000ULL) {
+            uint64_t kp = 0;
+            char nm[64]; nm[0] = 0;
+            char ns[128]; ns[0] = 0;
+            if (readMem(p18, &kp, 8) && kp > 0x10000ULL) {
+                uint64_t np = 0, nsp = 0;
+                readMem(kp + 0x10, &np, 8);
+                readMem(kp + 0x18, &nsp, 8);
+                BOOL okN = readCStrAt(np, nm, sizeof(nm));
+                BOOL okS = readCStrAt(nsp, ns, sizeof(ns));
+                n = snprintf(tmp, sizeof(tmp), "P18CLS %llx %s.%s",
+                             (unsigned long long)kp, okS ? ns : "?", okN ? nm : "?");
+                queueLine(tmp, n);
+            }
+            uint8_t b2[0x60];
+            if (readMem(p18, b2, sizeof(b2))) {
+                NSMutableString *h = [NSMutableString stringWithCapacity:200];
+                for (int q = 0; q < 0x60; q++) [h appendFormat:@"%02x", b2[q]];
+                n = snprintf(tmp, sizeof(tmp), "P18HEX %llx %s", (unsigned long long)p18, h.UTF8String);
+                queueLine(tmp, n);
+                NSMutableString *ko = [NSMutableString string];
+                uint8_t kb = (uint8_t)((seed ^ gRSSeed) & 0xFF);
+                for (int q = 0; q < 0x60; q++) if (b2[q] == kb) [ko appendFormat:@"%d ", q];
+                if (ko.length) {
+                    n = snprintf(tmp, sizeof(tmp), "P18K k=%u at=%s", kb, ko.UTF8String);
+                    queueLine(tmp, n);
+                }
+            }
+            long long st = 0, it = 0;
+            unsigned long long sd = 0;
+            if (readMem(p18 + 0x18, &st, 8) && readMem(p18 + 0x20, &sd, 8) && readMem(p18 + 0x28, &it, 8)) {
+                n = snprintf(tmp, sizeof(tmp), "P18RS st=%lld seed=%llu iter=%lld", st, sd, it);
+                queueLine(tmp, n);
+            }
+        } else {
+            n = snprintf(tmp, sizeof(tmp), "P18 none");
+            queueLine(tmp, n);
+        }
+    }
+
     gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed; gLastFirst = first;
     if (first) { gNextA = d1; gNextB = d2; }
     refreshUI();
@@ -293,7 +336,7 @@ static uint32_t hook198(void *self, int a, int b) {
 static void flushBufs(void) {
     while (gQH != gQT) {
         int h = gQH;
-        gQH = (gQH + 1) & 15;
+        gQH = (gQH + 1) & 31;
         logLine([NSString stringWithUTF8String:gQ[h]]);
     }
 }
@@ -821,7 +864,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE76 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE77 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
