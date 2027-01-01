@@ -89,15 +89,6 @@ static void updateLabel(NSString *t) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (gLabel) gLabel.text = t; });
 }
 
-static void updateStat(NSString *t, UIColor *c) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gStat) {
-            gStat.text = t;
-            if (c) gStat.textColor = c;
-        }
-    });
-}
-
 static void refreshUI(void) {
     NSString *n = (gNextA > 0 && gNextB > 0) ?
         [NSString stringWithFormat:@"%d,%d", gNextA, gNextB] : @"?";
@@ -162,12 +153,8 @@ static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx) {
 
 static uint32_t inv_xs(uint32_t y) {
     uint32_t x = y;
-    x ^= x << 5;
-    x ^= x << 10;
-    x ^= x << 20;
-    x ^= x >> 17;
-    x ^= x << 13;
-    x ^= x << 26;
+    x ^= x << 5; x ^= x << 10; x ^= x << 20;
+    x ^= x >> 17; x ^= x << 13; x ^= x << 26;
     return x;
 }
 
@@ -261,59 +248,6 @@ static void captureSeed(void *self) {
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld", d1, d2, gRSState);
     queueLine(tmp, n);
 
-    {
-        uint8_t hb[0x40];
-        if (readMem(a, hb, sizeof(hb))) {
-            NSMutableString *h = [NSMutableString stringWithCapacity:130];
-            for (int q = 0; q < 0x40; q++) [h appendFormat:@"%02x", hb[q]];
-            n = snprintf(tmp, sizeof(tmp), "PRHEX %llx %s", (unsigned long long)a, h.UTF8String);
-            queueLine(tmp, n);
-        }
-    }
-
-    /* STATE77: follow the +0x18 pointer — the object the seed came from */
-    {
-        uint64_t p18 = 0;
-        if (readMem(a + 0x18, &p18, 8) && p18 > 0x10000ULL) {
-            uint64_t kp = 0;
-            char nm[64]; nm[0] = 0;
-            char ns[128]; ns[0] = 0;
-            if (readMem(p18, &kp, 8) && kp > 0x10000ULL) {
-                uint64_t np = 0, nsp = 0;
-                readMem(kp + 0x10, &np, 8);
-                readMem(kp + 0x18, &nsp, 8);
-                BOOL okN = readCStrAt(np, nm, sizeof(nm));
-                BOOL okS = readCStrAt(nsp, ns, sizeof(ns));
-                n = snprintf(tmp, sizeof(tmp), "P18CLS %llx %s.%s",
-                             (unsigned long long)kp, okS ? ns : "?", okN ? nm : "?");
-                queueLine(tmp, n);
-            }
-            uint8_t b2[0x60];
-            if (readMem(p18, b2, sizeof(b2))) {
-                NSMutableString *h = [NSMutableString stringWithCapacity:200];
-                for (int q = 0; q < 0x60; q++) [h appendFormat:@"%02x", b2[q]];
-                n = snprintf(tmp, sizeof(tmp), "P18HEX %llx %s", (unsigned long long)p18, h.UTF8String);
-                queueLine(tmp, n);
-                NSMutableString *ko = [NSMutableString string];
-                uint8_t kb = (uint8_t)((seed ^ gRSSeed) & 0xFF);
-                for (int q = 0; q < 0x60; q++) if (b2[q] == kb) [ko appendFormat:@"%d ", q];
-                if (ko.length) {
-                    n = snprintf(tmp, sizeof(tmp), "P18K k=%u at=%s", kb, ko.UTF8String);
-                    queueLine(tmp, n);
-                }
-            }
-            long long st = 0, it = 0;
-            unsigned long long sd = 0;
-            if (readMem(p18 + 0x18, &st, 8) && readMem(p18 + 0x20, &sd, 8) && readMem(p18 + 0x28, &it, 8)) {
-                n = snprintf(tmp, sizeof(tmp), "P18RS st=%lld seed=%llu iter=%lld", st, sd, it);
-                queueLine(tmp, n);
-            }
-        } else {
-            n = snprintf(tmp, sizeof(tmp), "P18 none");
-            queueLine(tmp, n);
-        }
-    }
-
     gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed; gLastFirst = first;
     if (first) { gNextA = d1; gNextB = d2; }
     refreshUI();
@@ -333,6 +267,31 @@ static uint32_t hook198(void *self, int a, int b) {
     return orig(self, a, b);
 }
 
+/* STATE79: decorator Next() hook — logs the RandomState it holds */
+static uint64_t gDecNext = 0;
+static uint32_t hookDecNext(void *self) {
+    @try {
+        uint64_t sp = 0;
+        if (readMem((uint64_t)self + 0x18, &sp, 8) && sp > 0x10000ULL) {
+            long long s = 0, it = 0;
+            unsigned long long sd = 0;
+            if (readMem(sp + 0x18, &s, 8) && readMem(sp + 0x20, &sd, 8) && readMem(sp + 0x28, &it, 8)) {
+                static long long lastIt = -1;
+                if (it != lastIt) {
+                    lastIt = it;
+                    char tmp[256];
+                    int n = snprintf(tmp, sizeof(tmp), "DECOR st=%lld seed=%llu iter=%lld xor=%llu",
+                                     s, sd, it, (unsigned long long)(sd ^ it));
+                    queueLine(tmp, n);
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+    uint32_t (*orig)(void *) = (uint32_t (*)(void *))gDecNext;
+    if (!orig) return 0;
+    return orig(self);
+}
+
 static void flushBufs(void) {
     while (gQH != gQT) {
         int h = gQH;
@@ -347,6 +306,7 @@ typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
 static uint64_t gPRStr[8]; static int gPRStrCnt;
 static uint64_t gCls[16]; static int gClsCnt;
 static uint64_t gPRClass = 0;
+static uint64_t gDecClass = 0;
 static uint64_t gU16[16]; static int gU16Cnt;
 static long long gBestSt = -1;
 
@@ -461,21 +421,6 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
     }
 }
 
-static void logRSList(void) {
-    for (int i = 0; i < gRSN; i++) {
-        logLine([NSString stringWithFormat:@"RS[%d] %llx st=%lld seed=%llu iter=%lld",
-                 i, gRSList[i].addr, gRSList[i].st, gRSList[i].sd, gRSList[i].it]);
-    }
-    if (gBestRS) {
-        uint8_t buf[0x60];
-        if (readMem(gBestRS, buf, sizeof(buf))) {
-            NSMutableString *h = [NSMutableString stringWithCapacity:192];
-            for (int i = 0; i < 0x60; i++) [h appendFormat:@"%02x", buf[i]];
-            logLine([NSString stringWithFormat:@"RSHEX %llx %@", gBestRS, h]);
-        }
-    }
-}
-
 static void checkClass(uint64_t cp) {
     char nm[64]; nm[0] = 0;
     char ns[128]; ns[0] = 0;
@@ -484,9 +429,14 @@ static void checkClass(uint64_t cp) {
     readMem(cp + 0x18, &nsp, 8);
     BOOL okN = readCStrAt(np, nm, sizeof(nm));
     BOOL okS = readCStrAt(nsp, ns, sizeof(ns));
-    if (okN && okS && strcmp(nm, "PseudoRandom") == 0 && strncmp(ns, "PierPlay", 8) == 0 && !gPRClass) {
+    if (!okN) return;
+    if (strcmp(nm, "PseudoRandom") == 0 && strncmp(ns, "PierPlay", 8) == 0 && !gPRClass) {
         gPRClass = cp;
         logLine([NSString stringWithFormat:@"PRCLASS %llx", cp]);
+    }
+    if (strcmp(nm, "CappedRandomStateDecorator") == 0 && !gDecClass) {
+        gDecClass = cp;
+        logLine([NSString stringWithFormat:@"DECCLASS %llx", cp]);
     }
 }
 
@@ -495,7 +445,6 @@ static void refreshRS(void) {
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
     logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld n=%d", gRSState, gRSIter, gRSN]);
-    logRSList();
     refreshUI();
 }
 
@@ -503,7 +452,7 @@ static void installHooks(void) {
     if (gHooked) return;
     refreshRS();
 
-    gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0;
+    gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0; gDecClass = 0;
     walkRegions(cbStr, NO);
     walkRegions(cbCls, NO);
     for (int j = 0; j < gClsCnt; j++) checkClass(gCls[j]);
@@ -523,6 +472,22 @@ static void installHooks(void) {
         writeMem(gPRClass + 0x198, &ours, 8);
     }
     logLine([NSString stringWithFormat:@"HOOKED 188=%d 198=%d", gOrig188 ? 1 : 0, gOrig198 ? 1 : 0]);
+
+    if (gDecClass) {
+        uint64_t want = gUFBase + 0x267a830ULL;
+        for (uint64_t off = 0x100; off < 0x300; off += 8) {
+            uint64_t v = 0;
+            readMem(gDecClass + off, &v, 8);
+            if (v == want) {
+                gDecNext = v;
+                uint64_t ours = (uint64_t)(uintptr_t)&hookDecNext;
+                writeMem(gDecClass + off, &ours, 8);
+                logLine([NSString stringWithFormat:@"DECHOOK off=%llx", off]);
+                break;
+            }
+        }
+        if (!gDecNext) logLine(@"DECHOOK not found");
+    }
     gHooked = 1;
 }
 
@@ -626,22 +591,6 @@ static BOOL scanDice(const uint8_t *b, NSUInteger n, int depth, int *d1, int *d2
     return NO;
 }
 
-static void scanGS(const uint8_t *b, NSUInteger n, int key) {
-    const char *pat = "DICE_ROLL";
-    size_t pl = 9;
-    for (NSUInteger i = 0; i + pl < n; i++) {
-        if ((uint8_t)(b[i] ^ key) != 'D') continue;
-        int ok = 1;
-        for (size_t j = 0; j < pl; j++) if ((uint8_t)(b[i + j] ^ key) != (uint8_t)pat[j]) { ok = 0; break; }
-        if (!ok) continue;
-        NSUInteger len = n - i; if (len > 72) len = 72;
-        NSMutableString *h = [NSMutableString stringWithCapacity:len * 2];
-        for (NSUInteger j = 0; j < len; j++) [h appendFormat:@"%02x", (uint8_t)(b[i + j] ^ key)];
-        logLine([NSString stringWithFormat:@"GSDICE k=%d @%lu %@", key, (unsigned long)i, h]);
-        return;
-    }
-}
-
 static void pollCa(void) {
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -654,13 +603,11 @@ static void pollCa(void) {
             if ([seen containsObject:n]) continue;
             [seen addObject:n];
             gCaCount++;
-            logLine([NSString stringWithFormat:@"CA#%d %@", gCaCount, n]);
             NSString *full = [docs stringByAppendingPathComponent:n];
             NSData *d = [NSData dataWithContentsOfFile:full];
             if (!d.length) continue;
             const uint8_t *b = d.bytes;
             NSUInteger dn = d.length;
-            scanGS(b, dn, 0x45);
             if (dn < 45) continue;
             int off = -1; int k = -1;
             for (int o = 3; o <= 6 && k < 0; o++) {
@@ -676,7 +623,6 @@ static void pollCa(void) {
                 }
             }
             if (k < 0) continue;
-            if (k != 0x45) scanGS(b, dn, k);
             NSMutableData *dec = [NSMutableData dataWithLength:dn];
             uint8_t *p = dec.mutableBytes;
             for (NSUInteger i = 0; i < dn; i++) p[i] = (uint8_t)(b[i] ^ k);
@@ -864,7 +810,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE77 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE79 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
