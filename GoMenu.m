@@ -19,11 +19,9 @@ static NSMutableSet *gSeenCa;
 static NSMutableArray *gTable;
 static int gCaCount, gRollCount;
 static int gLastGo = -1;
-static NSMutableArray *gCands;          // candidates from last scan
 static NSString *gNextStr;
-static unsigned long long gLockAddr = 0;
+static NSString *gScanInfo;
 static volatile int gScanBusy = 0;
-static int gSwap = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -39,7 +37,6 @@ static void logInit(void) {
     gWatched = [NSMutableDictionary new];
     gSeenCa = [NSMutableSet new];
     gTable = [NSMutableArray new];
-    gCands = [NSMutableArray new];
     gRollCount = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"MMRollCount"];
     NSString *ts = [[NSUserDefaults standardUserDefaults] stringForKey:@"MMTable"];
     if (ts.length) {
@@ -77,15 +74,10 @@ static void updateStat(NSString *t, UIColor *c) {
 }
 
 static void refreshPrediction(void) {
-    NSString *next = @"?";
-    if (gNextStr.length) next = gNextStr;
-    else if (gRollCount < (int)gTable.count) next = gTable[gRollCount];
+    NSString *next = gNextStr.length ? gNextStr : @"?";
     updateLabel([NSString stringWithFormat:@"NEXT: %@  (#%d)", next, gRollCount + 1]);
-    NSArray *c = nil;
-    @synchronized (gCands) { c = [gCands copy]; }
-    NSString *st = gLockAddr ? @"LOCKED" : (c.count ? @"unlocked" : @"-");
-    updateStat([NSString stringWithFormat:@"learned: %lu ca: %d cands: %lu %@",
-                (unsigned long)gTable.count, gCaCount, (unsigned long)c.count, st], UIColor.whiteColor);
+    updateStat([NSString stringWithFormat:@"learned: %lu ca: %d %@",
+                (unsigned long)gTable.count, gCaCount, gScanInfo ?: @"scan: -"], UIColor.whiteColor);
 }
 
 #pragma mark - helpers
@@ -186,7 +178,7 @@ static BOOL scanDice(const uint8_t *b, NSUInteger n, int depth, int *d1, int *d2
     return NO;
 }
 
-#pragma mark - PseudoRandom object scan
+#pragma mark - memory scan
 
 static BOOL readMem(uint64_t addr, void *buf, size_t len) {
     vm_size_t out = 0;
@@ -195,130 +187,169 @@ static BOOL readMem(uint64_t addr, void *buf, size_t len) {
     return kr == KERN_SUCCESS && out == len;
 }
 
-static BOOL readCStr(uint64_t addr, char *buf, size_t max) {
-    if (addr < 0x100000000ULL) return NO;
-    if (!readMem(addr, buf, max - 1)) return NO;
-    buf[max - 1] = 0;
-    for (size_t i = 0; i < max; i++) {
-        if (buf[i] == 0) return i > 0;
-        if (buf[i] < 0x20 || buf[i] > 0x7e) return NO;
+#define NCLS 4
+static const char *gNeedles[NCLS] = {
+    "StatefulRandom", "RandomState", "CappedRandomStateDecorator", "PseudoRandom"
+};
+static uint64_t gStrAddrs[NCLS][6];
+static int gStrCnt[NCLS];
+static uint64_t gClsPtrs[NCLS][8];
+static int gClsCnt[NCLS];
+static int gObjCnt[NCLS];
+static uint64_t gDiceStr[8];
+static int gDiceCnt;
+static uint64_t gDiceRefs[16];
+static int gDiceRefCnt;
+static unsigned long long gScanBytes;
+
+typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
+
+static void walkRegions(RegCB cb, BOOL writableOnly) {
+    vm_address_t addr = 0;
+    while (1) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        vm_address_t region = addr;
+        vm_region_flavor_t flavor = VM_REGION_BASIC_INFO_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &region, &size, flavor,
+                                        (vm_region_info_t)&info, &count, &object_name);
+        if (kr != KERN_SUCCESS) break;
+        addr = region + size;
+        if (!(info.protection & VM_PROT_READ)) continue;
+        if (writableOnly && !(info.protection & VM_PROT_WRITE)) continue;
+        if (size < 0x1000) continue;
+        if (size > (vm_size_t)200 * 1024 * 1024) continue;
+        if (gScanBytes > 1500ULL * 1024 * 1024) break;
+        vm_offset_t data = 0;
+        mach_msg_type_number_t dsz = 0;
+        if (vm_read(mach_task_self(), region, (vm_size_t)size, &data, &dsz) != KERN_SUCCESS) continue;
+        gScanBytes += dsz;
+        cb((uint8_t *)data, (size_t)dsz, (uint64_t)region);
+        vm_deallocate(mach_task_self(), data, dsz);
     }
-    return NO;
 }
 
-static BOOL classIsPseudoRandom(uint64_t klass) {
-    if (klass < 0x100000000ULL) return NO;
-    char buf[128];
-    const uint64_t offs[4] = {0x10, 0x08, 0x18, 0x20};
-    for (int i = 0; i < 4; i++) {
-        uint64_t nameptr = 0;
-        if (!readMem(klass + offs[i], &nameptr, 8)) continue;
-        if (readCStr(nameptr, buf, sizeof(buf))) {
-            if (strstr(buf, "PseudoRandom") != NULL) return YES;
+static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
+    for (size_t i = 0; i + 24 < len; i++) {
+        uint8_t c = base[i];
+        if (c != 'S' && c != 'R' && c != 'C' && c != 'P' && c != 'D') continue;
+        for (int n = 0; n < NCLS; n++) {
+            if (gStrCnt[n] >= 6) continue;
+            const char *nd = gNeedles[n];
+            size_t nl = strlen(nd);
+            if (base[i] != (uint8_t)nd[0]) continue;
+            if (memcmp(base + i, nd, nl) != 0) continue;
+            if (base[i + nl] != 0) continue;
+            uint64_t a = ra + i;
+            int dup = 0;
+            for (int j = 0; j < gStrCnt[n]; j++) if (gStrAddrs[n][j] == a) dup = 1;
+            if (!dup) {
+                gStrAddrs[n][gStrCnt[n]++] = a;
+                logLine([NSString stringWithFormat:@"STR %s addr=%llx", nd, a]);
+            }
+        }
+        if (c == 'D' && gDiceCnt < 8) {
+            if (memcmp(base + i, "DICE_ROLL", 9) == 0) {
+                uint64_t a = ra + i;
+                int dup = 0;
+                for (int j = 0; j < gDiceCnt; j++) if (gDiceStr[j] == a) dup = 1;
+                if (!dup) {
+                    gDiceStr[gDiceCnt++] = a;
+                    logLine([NSString stringWithFormat:@"STR DICE_ROLL addr=%llx", a]);
+                }
+            }
         }
     }
-    return NO;
 }
 
-static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx, uint32_t *out) {
-    uint32_t i = (*idx + 1) & 15;
-    uint64_t t = (uint64_t)Q[i] * 0x1d0a0f6eULL + (uint64_t)(*c);
-    uint32_t cn = (uint32_t)(t >> 32);
-    uint32_t x = (uint32_t)(t & 0xFFFFFFFFu) + cn;
-    if (cn > x) { cn++; x++; }
-    Q[i] = 0xFFFFFFFEu - x;
-    *c = cn;
-    *idx = i;
-    *out = Q[i];
+static void cbRef(uint8_t *base, size_t len, uint64_t ra) {
+    for (size_t off = 0; off + 8 <= len; off += 8) {
+        uint64_t v;
+        memcpy(&v, base + off, 8);
+        if (v < 0x10000ULL) continue;
+        for (int n = 0; n < NCLS; n++) {
+            for (int j = 0; j < gStrCnt[n]; j++) {
+                if (v != gStrAddrs[n][j]) continue;
+                if (gClsCnt[n] >= 8) continue;
+                uint64_t cp = ra + off - 0x10;
+                int dup = 0;
+                for (int k = 0; k < gClsCnt[n]; k++) if (gClsPtrs[n][k] == cp) dup = 1;
+                if (!dup) {
+                    gClsPtrs[n][gClsCnt[n]++] = cp;
+                    logLine([NSString stringWithFormat:@"CLS %s ptr=%llx", gNeedles[n], cp]);
+                }
+            }
+        }
+        for (int j = 0; j < gDiceCnt; j++) {
+            if (v != gDiceStr[j]) continue;
+            if (gDiceRefCnt >= 16) continue;
+            uint64_t loc = ra + off;
+            int dup = 0;
+            for (int k = 0; k < gDiceRefCnt; k++) if (gDiceRefs[k] == loc) dup = 1;
+            if (dup) continue;
+            gDiceRefs[gDiceRefCnt++] = loc;
+            logLine([NSString stringWithFormat:@"DREF addr=%llx", loc]);
+            uint8_t win[0x80];
+            if (readMem(loc - 0x20, win, sizeof(win))) {
+                NSMutableString *hx = [NSMutableString string];
+                for (int k = 0; k < 0x80; k++) [hx appendFormat:@"%02x", win[k]];
+                logLine([NSString stringWithFormat:@"DWIN %llx %@", loc - 0x20, hx]);
+            }
+        }
+    }
+}
+
+static void cbObj(uint8_t *base, size_t len, uint64_t ra) {
+    for (size_t off = 0; off + 8 <= len; off += 8) {
+        uint64_t v;
+        memcpy(&v, base + off, 8);
+        if (v < 0x10000ULL) continue;
+        for (int n = 0; n < NCLS; n++) {
+            for (int j = 0; j < gClsCnt[n]; j++) {
+                if (v != gClsPtrs[n][j]) continue;
+                if (gObjCnt[n] >= 10) continue;
+                gObjCnt[n]++;
+                uint64_t oa = ra + off;
+                NSMutableString *hx = [NSMutableString string];
+                size_t dn = (off + 0x80 <= len) ? 0x80 : (len - off);
+                for (size_t k = 0; k < dn; k++) [hx appendFormat:@"%02x", base[off + k]];
+                logLine([NSString stringWithFormat:@"OBJ %s #%d addr=%llx %@",
+                         gNeedles[n], gObjCnt[n], oa, hx]);
+            }
+        }
+    }
 }
 
 static void scanForPR(void) {
-    if (gScanBusy) { logLine(@"PSRSCAN skipped busy"); return; }
+    if (gScanBusy) { logLine(@"SCAN skipped busy"); return; }
     gScanBusy = 1;
     @try {
-        NSMutableArray *found = [NSMutableArray array];
-        vm_address_t addr = 0;
-        unsigned long long scanned = 0;
-        int hits = 0;
-        while (1) {
-            vm_size_t size = 0;
-            vm_region_basic_info_data_64_t info;
-            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-            vm_address_t region = addr;
-            vm_region_flavor_t flavor = VM_REGION_BASIC_INFO_64;
-            mach_port_t object_name = MACH_PORT_NULL;
-            kern_return_t kr = vm_region_64(mach_task_self(), &region, &size, flavor,
-                                            (vm_region_info_t)&info, &count, &object_name);
-            if (kr != KERN_SUCCESS) break;
-            addr = region + size;
-            if (!(info.protection & VM_PROT_READ)) continue;
-            if (size < 0x40 || size > (vm_size_t)200 * 1024 * 1024) continue;
-            if (scanned > 1200ULL * 1024 * 1024) break;
-            vm_offset_t data = 0;
-            mach_msg_type_number_t dsz = 0;
-            if (vm_read(mach_task_self(), region, (vm_size_t)size, &data, &dsz) != KERN_SUCCESS) continue;
-            scanned += size;
-            const uint8_t *base = (const uint8_t *)data;
-            for (size_t off = 0; off + 0x40 <= (size_t)dsz; off += 8) {
-                uint64_t klass = 0, qptr = 0;
-                memcpy(&klass, base + off, 8);
-                if (klass < 0x100000000ULL) continue;
-                memcpy(&qptr, base + off + 0x20, 8);
-                if (qptr < 0x100000000ULL) continue;
-                uint32_t arrlen = 0;
-                if (!readMem(qptr + 0x18, &arrlen, 4)) continue;
-                if (arrlen != 16) continue;
-                uint32_t c = 0, idx = 0;
-                memcpy(&c, base + off + 0x28, 4);
-                memcpy(&idx, base + off + 0x2c, 4);
-                if (idx > 15) continue;
-                if (c == 0 || c > 0x1d0a0f70u) continue;
-                if (!classIsPseudoRandom(klass)) continue;
-                uint32_t Q[16];
-                if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
-                int nz = 0;
-                for (int z = 0; z < 16; z++) if (Q[z]) nz++;
-                if (nz < 8) continue;
-                uint32_t c2 = c, i2 = idx, o1 = 0, o2 = 0;
-                cmwcStep(Q, &c2, &i2, &o1);
-                cmwcStep(Q, &c2, &i2, &o2);
-                int d1 = 1 + (int)(((uint64_t)o1 * 6) >> 32);
-                int d2 = 1 + (int)(((uint64_t)o2 * 6) >> 32);
-                unsigned long long a = (unsigned long long)(region + off);
-                logLine([NSString stringWithFormat:@"PRCAND #%d addr=%llx q=%llx c=%u i=%u o1=%u o2=%u next=%d,%d rc=%d",
-                         hits, a, qptr, c, idx, o1, o2, d1, d2, gRollCount]);
-                NSMutableString *qs = [NSMutableString string];
-                for (int z = 0; z < 16; z++) [qs appendFormat:@"%08x ", Q[z]];
-                logLine([NSString stringWithFormat:@"PRQ #%d %@", hits, qs]);
-                [found addObject:@{@"addr": @(a), @"a": @(d1), @"b": @(d2), @"rc": @(gRollCount)}];
-                hits++;
-                if (hits >= 24) break;
-            }
-            vm_deallocate(mach_task_self(), data, dsz);
-            if (hits >= 24) break;
-        }
-        @synchronized (gCands) { gCands = found; }
-        NSString *nstr = nil;
-        if (gLockAddr) {
-            for (NSDictionary *cd in found) {
-                if ([cd[@"addr"] unsignedLongLongValue] == gLockAddr) {
-                    int a = [cd[@"a"] intValue], b = [cd[@"b"] intValue];
-                    nstr = [NSString stringWithFormat:@"%d,%d", gSwap ? b : a, gSwap ? a : b];
-                    break;
-                }
-            }
-            if (!nstr) logLine(@"PSR lock addr missing in new scan");
-        }
-        if (!nstr && found.count) {
-            NSDictionary *cd = found.firstObject;
-            nstr = [NSString stringWithFormat:@"%d,%d?", [cd[@"a"] intValue], [cd[@"b"] intValue]];
-        }
-        gNextStr = nstr;
-        logLine([NSString stringWithFormat:@"PSRSCAN done scanned=%llu hits=%d lock=%llx next=%@",
-                 scanned, hits, gLockAddr, nstr ?: @"?"]);
+        for (int n = 0; n < NCLS; n++) { gStrCnt[n] = 0; gClsCnt[n] = 0; gObjCnt[n] = 0; }
+        gDiceCnt = 0; gDiceRefCnt = 0; gScanBytes = 0;
+        gScanInfo = @"scan: run";
+        refreshPrediction();
+
+        walkRegions(cbStr, NO);
+        logLine([NSString stringWithFormat:@"STRPASS bytes=%llu dice=%d", gScanBytes, gDiceCnt]);
+
+        walkRegions(cbRef, NO);
+        logLine([NSString stringWithFormat:@"REFPASS bytes=%llu refs=%d", gScanBytes, gDiceRefCnt]);
+
+        walkRegions(cbObj, YES);
+        logLine([NSString stringWithFormat:@"OBJPASS bytes=%llu", gScanBytes]);
+
+        gScanInfo = [NSString stringWithFormat:@"s%d c%d o%d d%d r%d",
+                     gStrCnt[0], gClsCnt[0], gObjCnt[0], gDiceCnt, gDiceRefCnt];
+        logLine([NSString stringWithFormat:@"SCAN done str=%d,%d,%d,%d cls=%d,%d,%d,%d obj=%d,%d,%d,%d dice=%d refs=%d",
+                 gStrCnt[0], gStrCnt[1], gStrCnt[2], gStrCnt[3],
+                 gClsCnt[0], gClsCnt[1], gClsCnt[2], gClsCnt[3],
+                 gObjCnt[0], gObjCnt[1], gObjCnt[2], gObjCnt[3],
+                 gDiceCnt, gDiceRefCnt]);
         refreshPrediction();
     } @catch (NSException *e) {
-        logLine([NSString stringWithFormat:@"PSRSCAN exc %@", e.reason]);
+        logLine([NSString stringWithFormat:@"SCAN exc %@", e.reason]);
     }
     gScanBusy = 0;
 }
@@ -379,27 +410,6 @@ static void pollCa(void) {
             if (scanDice((const uint8_t *)dec.bytes + off, dec.length - (NSUInteger)off, 0, &d1, &d2)) {
                 NSString *pair = [NSString stringWithFormat:@"%d,%d", d1, d2];
                 logLine([NSString stringWithFormat:@"DICE %@ %@", n, pair]);
-
-                // match against the candidates computed after the previous roll
-                NSArray *cands = nil;
-                @synchronized (gCands) { cands = [gCands copy]; }
-                int mi = -1, mswap = 0;
-                unsigned long long maddr = 0;
-                for (NSUInteger ci = 0; ci < cands.count; ci++) {
-                    NSDictionary *cd = cands[ci];
-                    int ca1 = [cd[@"a"] intValue], cb1 = [cd[@"b"] intValue];
-                    if (ca1 == d1 && cb1 == d2) { mi = (int)ci; maddr = [cd[@"addr"] unsignedLongLongValue]; break; }
-                    if (ca1 == d2 && cb1 == d1 && mi < 0) { mi = (int)ci; mswap = 1; maddr = [cd[@"addr"] unsignedLongLongValue]; }
-                }
-                if (mi >= 0) {
-                    logLine([NSString stringWithFormat:@"MATCH%s cand#%d addr=%llx",
-                             mswap ? @"SWAP" : @"", mi, maddr]);
-                    gLockAddr = maddr;
-                    gSwap = mswap;
-                } else {
-                    logLine([NSString stringWithFormat:@"MATCH none cands=%lu", (unsigned long)cands.count]);
-                }
-
                 if (gRollCount >= 1) {
                     while ((int)gTable.count < gRollCount) [gTable addObject:@"?"];
                     gTable[gRollCount - 1] = pair;
@@ -409,8 +419,6 @@ static void pollCa(void) {
                 }
                 gNextStr = nil;
                 refreshPrediction();
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
-                               dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
             }
         }
         for (NSString *n in gSeenCa.allObjects) {
@@ -568,7 +576,6 @@ static void installNetHooks(void) {
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN tapped");
     updateLabel(@"SCANNING");
-    gNextStr = nil;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
 @end
@@ -655,7 +662,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE29 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE30 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
@@ -664,4 +671,6 @@ __attribute__((constructor)) static void start(void) {
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(0, 0), ^{ startWatcher(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
