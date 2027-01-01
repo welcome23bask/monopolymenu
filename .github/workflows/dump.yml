@@ -5,92 +5,46 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: search
+      - name: fetch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download clean --repo welcome23bask/monopolymenu -p "*.ipa" --clobber
+          ls -la *.ipa
+      - name: read
         run: |
           python3 - <<'EOF'
-          MASK = 0xFFFFFFFF
-          S = 18446744072600298928
-          I = 1
-          WANT = [4,5,4,3,6,6,5,2]
+          import zipfile, struct, glob
+          ipa = glob.glob("*.ipa")[0]
+          z = zipfile.ZipFile(ipa)
+          names = [n for n in z.namelist() if n.endswith("UnityFramework")]
+          print("IPA", ipa)
+          print("MEMBERS", names[:3])
+          if not names:
+              print("NO UnityFramework")
+              raise SystemExit
+          data = z.read(names[0])
+          print("SIZE", len(data))
 
-          def xs32(s):
-              s ^= (s << 13) & MASK
-              s ^= (s >> 17)
-              s ^= (s << 5) & MASK
-              return s & MASK
+          print("CODE_2679110", data[0x2679110:0x2679110+16].hex())
+          print("CONST_6451620", data[0x6451620:0x6451620+8].hex())
+          c, i = struct.unpack("<II", data[0x6451620:0x6451620+8])
+          print("c=%d i=%d" % (c, i))
 
-          def build(seed, iters=16, q15=0):
-              Q = [0]*16
-              s = seed & MASK
-              for i in range(iters):
-                  s = xs32(s)
-                  Q[i] = s
-              hi = (seed >> 32) & MASK
-              lo = seed & MASK
-              if q15 == 0:
-                  Q[15] = hi ^ lo
-              elif q15 == 1:
-                  Q[15] ^= (hi ^ lo)
-              return Q
+          for name, pat in (
+              ("P_w11", bytes.fromhex("cbed81524ba1a372")),
+              ("P_w12", bytes.fromhex("cced81524ca1a372")),
+              ("MUL",   bytes.fromhex("6e0f0a1d")),
+          ):
+              pos = 0
+              hits = []
+              while len(hits) < 6:
+                  k = data.find(pat, pos)
+                  if k < 0:
+                      break
+                  hits.append(hex(k))
+                  pos = k + 1
+              print(name, hits)
 
-          def gen(seed, n, iters=16, q15=0, c0=362436, i0=15, om=0):
-              Q = build(seed, iters, q15)
-              c = c0
-              i = i0
-              out = []
-              for _ in range(n):
-                  i = (i + 1) & 15
-                  t = Q[i] * 0x1d0a0f6e + c
-                  c = (t >> 32) & MASK
-                  x = ((t & MASK) + c) & MASK
-                  if c > x:
-                      c = (c + 1) & MASK
-                      x = (x + 1) & MASK
-                  Q[i] = (0xFFFFFFFE - x) & MASK
-                  v = Q[i]
-                  if om == 0:
-                      d = 1 + ((v * 6) >> 32)
-                  elif om == 1:
-                      d = (v % 6) + 1
-                  else:
-                      d = 1 + (v >> 29)
-                  out.append(d)
-              return out
-
-          print("=== standard stream d60..d100 ===")
-          d = gen(S ^ I, 400)
-          print(d[60:100])
-
-          print("=== WANT search 1M ===")
-          for sn, sd in (("S^I", S ^ I), ("S", S), ("hi^lo", (S >> 32) ^ (S & MASK))):
-              dd = gen(sd, 1000000)
-              n = 0
-              for st in range(len(dd) - 8):
-                  if dd[st:st+8] == WANT:
-                      print("LONG", sn, st)
-                      n += 1
-                      if n > 5:
-                          break
-
-          print("=== 4-dice pattern 4,5,4,3 in first 2000 ===")
-          for sn, sd in (("S^I", S ^ I), ("S", S), ("hi^lo", (S >> 32) ^ (S & MASK))):
-              dd = gen(sd, 2000)
-              for st in range(len(dd) - 4):
-                  if dd[st:st+4] == [4,5,4,3]:
-                      print("PAT4", sn, st)
-
-          print("=== variant scan: dice[72:80] == WANT ===")
-          hits = 0
-          for sn, sd in (("S^I", S ^ I), ("S", S), ("S+I", S + I)):
-              for iters in (15, 16):
-                  for q15 in (0, 1, 2):
-                      for c0 in (362436, 0, 1):
-                          for i0 in (15, 0):
-                              for om in (0, 1, 2):
-                                  dd = gen(sd, 120, iters, q15, c0, i0, om)
-                                  if dd[72:80] == WANT:
-                                      print("HIT72", sn, iters, q15, c0, i0, om)
-                                      hits += 1
-          print("hits72", hits)
           print("DONE")
           EOF
