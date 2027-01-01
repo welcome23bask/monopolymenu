@@ -11,24 +11,19 @@
 #import <stdlib.h>
 #import <unistd.h>
 #import <sys/time.h>
-#import <sys/utsname.h>
 #import <Security/Security.h>
 
 static NSMutableString *gLog;
 static NSFileHandle *gFH;
 static time_t gT0;
-static NSMutableDictionary *gWatched;
 static int gRollCount;
 static int gLastGo = -1;
 static BOOL gLoadedScan = NO;
 static NSString *gInfo;
 
-static int gDiagPass = 0, gDiagFail = 0, gDiagWarn = 0, gDiagSkip = 0, gDiagUnk = 0;
-
 static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
-static volatile int gHookCalls188 = 0, gHookCalls198 = 0;
 
 static char gQ[8][512];
 static volatile int gQH = 0, gQT = 0;
@@ -40,20 +35,7 @@ static long long gRSIter = 1;
 static int gNextA = 0, gNextB = 0;
 
 static uint64_t gSeenSelf[16]; static int gSeenN = 0;
-static uint64_t gSeedRing[16]; static int gSeedRingN = 0;
 static long long gLastCapMs = 0;
-
-static uint64_t gHeapAddr = 0; static size_t gHeapSize = 0;
-static uint64_t gRSPoolAddr = 0; static size_t gRSPoolSize = 0;
-static uint64_t gIdleSeen[32]; static int gIdleN = 0;
-static long long gIdleMs = 0;
-static int gIdleTicks = 0;
-static int gIdlePR = 0, gIdlePRdice = 0, gIdleRS = 0, gIdleRSk = 0;
-
-static int gCaSeen = 0, gCaDice = 0, gCaDecoded = 0;
-static int gPredOk = 0, gPredMiss = 0, gSeedMatch = 0;
-static BOOL gOverlayBuilt = NO;
-static BOOL gVt188Ok = NO, gVt198Ok = NO;
 
 static long long nowMs(void) {
     struct timeval tv;
@@ -72,7 +54,6 @@ static void logInit(void) {
     if (![fm fileExistsAtPath:p]) [fm createFileAtPath:p contents:nil attributes:nil];
     gFH = [NSFileHandle fileHandleForWritingAtPath:p];
     [gFH seekToEndOfFile];
-    gWatched = [NSMutableDictionary new];
     gRollCount = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"MMRollCount"];
 }
 
@@ -87,12 +68,6 @@ static void logLine(NSString *s) {
     NSData *data = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
     @synchronized (gFH) { [gFH writeData:data]; }
 }
-
-static void diagPass(NSString *s) { gDiagPass++; logLine([@"[DIAG] [PASS] " stringByAppendingString:s]); }
-static void diagFail(NSString *s) { gDiagFail++; logLine([@"[DIAG] [FAIL] " stringByAppendingString:s]); }
-static void diagWarn(NSString *s) { gDiagWarn++; logLine([@"[DIAG] [WARN] " stringByAppendingString:s]); }
-static void diagSkip(NSString *s) { gDiagSkip++; logLine([@"[DIAG] [SKIP] " stringByAppendingString:s]); }
-static void diagUnk(NSString *s)  { gDiagUnk++;  logLine([@"[DIAG] [UNKNOWN] " stringByAppendingString:s]); }
 
 static UILabel *gLabel;
 static UILabel *gStat;
@@ -116,11 +91,6 @@ static void refreshUI(void) {
         [NSString stringWithFormat:@"%d,%d", gNextA, gNextB] : @"?";
     updateLabel([NSString stringWithFormat:@"NEXT: %@", n]);
     updateStat([NSString stringWithFormat:@"st%lld %@", gRSState, gInfo ?: @"-"], UIColor.whiteColor);
-}
-
-static NSString *shortPathOf(NSString *p) {
-    if (p.length > 60) return [p substringToIndex:60];
-    return p ?: @"";
 }
 
 static BOOL readMem(uint64_t addr, void *buf, size_t len) {
@@ -155,29 +125,6 @@ static BOOL isCodePtr(uint64_t v) {
     if (v < gUFBase) return NO;
     if (v > gUFBase + 0x8000000ULL) return NO;
     return YES;
-}
-
-static void regionOf(uint64_t a, uint64_t *baseOut, size_t *sizeOut) {
-    vm_address_t addr = a & ~(uint64_t)4095;
-    for (int k = 0; k < 64; k++) {
-        vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        vm_address_t region = addr;
-        vm_region_flavor_t flavor = VM_REGION_BASIC_INFO_64;
-        mach_port_t object_name = MACH_PORT_NULL;
-        kern_return_t kr = vm_region_64(mach_task_self(), &region, &size, flavor,
-                                        (vm_region_info_t)&info, &count, &object_name);
-        if (kr != KERN_SUCCESS) return;
-        if (a >= region && a < region + size) {
-            if ((info.protection & VM_PROT_WRITE) && size >= 0x1000 && size <= (vm_size_t)400 * 1024 * 1024) {
-                *baseOut = region;
-                *sizeOut = size;
-            }
-            return;
-        }
-        addr = region + size;
-    }
 }
 
 #pragma mark - CMWC
@@ -254,18 +201,8 @@ static void queueLine(const char *s, int len) {
     gQT = next;
 }
 
-static void addSeed(uint64_t seed) {
-    for (int i = 0; i < gSeedRingN; i++) if (gSeedRing[i] == seed) return;
-    if (gSeedRingN < 16) gSeedRing[gSeedRingN++] = seed;
-    else {
-        for (int k = 1; k < 16; k++) gSeedRing[k - 1] = gSeedRing[k];
-        gSeedRing[15] = seed;
-    }
-}
-
 static void captureSeed(void *self) {
     uint64_t a = (uint64_t)self;
-    regionOf(a, &gHeapAddr, &gHeapSize);
     for (int i = 0; i < gSeenN; i++) if (gSeenSelf[i] == a) return;
     if (gSeenN < 16) gSeenSelf[gSeenN++] = a;
     else {
@@ -285,23 +222,20 @@ static void captureSeed(void *self) {
     uint64_t seed = seedFromQ(Q);
     if (!validSeed(seed, Q)) return;
     if (!isDiceSeed(seed)) return;
-    addSeed(seed);
 
     long long t = nowMs();
     int first = (t - gLastCapMs) > 2000;
     gLastCapMs = t;
 
     char tmp[512];
-    int n = snprintf(tmp, sizeof(tmp),
-                     "NEWPR self=%llx seed=%llu k=%llu st=%lld first=%d",
-                     (unsigned long long)a, (unsigned long long)seed,
+    int n = snprintf(tmp, sizeof(tmp), "NEWPR seed=%llu k=%llu st=%lld first=%d",
+                     (unsigned long long)seed,
                      (unsigned long long)(seed ^ gRSSeed), gRSState, first);
     queueLine(tmp, n);
 
     int d1 = 0, d2 = 0;
     simulate(seed, gRSState, &d1, &d2);
-    n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu self=%llx first=%d",
-                 d1, d2, gRSState, (unsigned long long)seed, (unsigned long long)a, first);
+    n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld", d1, d2, gRSState);
     queueLine(tmp, n);
 
     if (first) {
@@ -311,7 +245,6 @@ static void captureSeed(void *self) {
 }
 
 static uint32_t hook188(void *self) {
-    gHookCalls188++;
     captureSeed(self);
     uint32_t (*orig)(void *) = (uint32_t (*)(void *))gOrig188;
     if (!orig) return 0;
@@ -319,7 +252,6 @@ static uint32_t hook188(void *self) {
 }
 
 static uint32_t hook198(void *self, int a, int b) {
-    gHookCalls198++;
     captureSeed(self);
     uint32_t (*orig)(void *, int, int) = (uint32_t (*)(void *, int, int))gOrig198;
     if (!orig) return 0;
@@ -337,15 +269,11 @@ static void flushBufs(void) {
 #pragma mark - scan
 
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
-static unsigned long long gPassBytes;
 static uint64_t gPRStr[8]; static int gPRStrCnt;
 static uint64_t gCls[16]; static int gClsCnt;
 static uint64_t gPRClass = 0;
 static uint64_t gU16[16]; static int gU16Cnt;
 static long long gBestSt = -1;
-static int gRegions = 0, gWritableRegions = 0;
-static unsigned long long gRegionBytes = 0, gWritableBytes = 0;
-static int gAllRS = 0, gDiceRS = 0;
 
 static void walkRegions(RegCB cb, BOOL writableOnly) {
     vm_address_t addr = 0;
@@ -366,9 +294,6 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
         if (size < 0x1000) continue;
         if (size > (vm_size_t)400 * 1024 * 1024) continue;
         if (scanned > 2500ULL * 1024 * 1024) break;
-        gRegions++;
-        if (info.protection & VM_PROT_WRITE) { gWritableRegions++; gWritableBytes += size; }
-        gRegionBytes += size;
         vm_offset_t data = 0;
         mach_msg_type_number_t dsz = 0;
         if (vm_read(mach_task_self(), region, (vm_size_t)size, &data, &dsz) != KERN_SUCCESS) continue;
@@ -376,7 +301,6 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
         cb((uint8_t *)data, (size_t)dsz, (uint64_t)region);
         vm_deallocate(mach_task_self(), data, dsz);
     }
-    gPassBytes = scanned;
 }
 
 static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
@@ -445,53 +369,9 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
             if (!readMem(obj + 0x18, &st, 8)) continue;
             if (!readMem(obj + 0x20, &sd, 8)) continue;
             if (!readMem(obj + 0x28, &it, 8)) continue;
+            if (sd != gRSSeed) continue;
             if (st < 0 || st > 100000000LL) continue;
-            if (sd == 0) continue;
-            gAllRS++;
-            uint64_t k = (uint64_t)sd ^ gRSSeed;
-            if (sd == gRSSeed) {
-                gDiceRS++;
-                if (st > gBestSt) { gBestSt = st; gBestRS = obj; gRSState = st; gRSIter = it; }
-            } else if (k < (1ULL << 24)) {
-                gIdleRSk++;
-                logLine([NSString stringWithFormat:@"RSK obj=%llx state=%lld seed=%llu iter=%lld k=%llu",
-                         obj, st, sd, it, (unsigned long long)k]);
-            }
-        }
-    }
-}
-
-static void cbInst(uint8_t *base, size_t len, uint64_t ra) {
-    if (!gPRClass) return;
-    for (size_t off = 0; off + 0x40 <= len; off += 8) {
-        uint64_t v;
-        memcpy(&v, base + off, 8);
-        if (v != gPRClass) continue;
-        uint64_t oa = ra + off;
-        uint64_t qptr = 0;
-        uint32_t c = 0, i = 0, cnt = 0;
-        if (!readMem(oa + 0x20, &qptr, 8)) continue;
-        if (!readMem(oa + 0x28, &c, 4)) continue;
-        if (!readMem(oa + 0x2c, &i, 4)) continue;
-        if (!readMem(oa + 0x30, &cnt, 4)) continue;
-        if (i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
-        if (qptr < 0x100000000ULL) continue;
-        uint32_t Q[16];
-        if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
-        uint64_t seed = seedFromQ(Q);
-        if (!validSeed(seed, Q)) continue;
-        uint64_t k = seed ^ gRSSeed;
-        if (k < (1ULL << 24)) {
-            addSeed(seed);
-            logLine([NSString stringWithFormat:@"INSTPR addr=%llx cnt=%u seed=%llu k=%llu st=%lld",
-                     oa, cnt, (unsigned long long)seed, (unsigned long long)k, gRSState]);
-            if (cnt == 0) {
-                int d1 = 0, d2 = 0;
-                simulate(seed, gRSState, &d1, &d2);
-                logLine([NSString stringWithFormat:@"PREDICT %d,%d st=%lld seed=%llu self=%llx",
-                         d1, d2, gRSState, (unsigned long long)seed, (unsigned long long)oa]);
-                gNextA = d1; gNextB = d2;
-            }
+            if (st > gBestSt) { gBestSt = st; gBestRS = obj; gRSState = st; gRSIter = it; }
         }
     }
 }
@@ -507,209 +387,56 @@ static void checkClass(uint64_t cp) {
     if (okN && okS && strcmp(nm, "PseudoRandom") == 0 && strncmp(ns, "PierPlay", 8) == 0 && !gPRClass) {
         gPRClass = cp;
         logLine([NSString stringWithFormat:@"PRCLASS %llx", cp]);
-        diagPass([NSString stringWithFormat:@"PRCLASS %llx name=PseudoRandom ns=%s", cp, ns]);
     }
 }
 
 static void refreshRS(void) {
-    gU16Cnt = 0; gBestRS = 0; gBestSt = -1; gAllRS = 0; gDiceRS = 0; gIdleRSk = 0;
+    gU16Cnt = 0; gBestRS = 0; gBestSt = -1;
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
-    logLine([NSString stringWithFormat:@"RSSCAN best=%llx st=%lld iter=%lld all=%d dice=%d rsk=%d",
-             gBestRS, gRSState, gRSIter, gAllRS, gDiceRS, gIdleRSk]);
-    if (gBestRS) regionOf(gBestRS, &gRSPoolAddr, &gRSPoolSize);
-}
-
-static void diagSummary(void) {
-    logLine(@"--- DIAG SUMMARY ---");
-    logLine([NSString stringWithFormat:@"[DIAG] PASS=%d FAIL=%d WARN=%d SKIP=%d UNKNOWN=%d",
-             gDiagPass, gDiagFail, gDiagWarn, gDiagSkip, gDiagUnk]);
-    logLine([NSString stringWithFormat:@"[DIAG] uf=%llx hooked=%d calls188=%d calls198=%d",
-             gUFBase, gHooked, gHookCalls188, gHookCalls198]);
-    logLine([NSString stringWithFormat:@"[DIAG] rs=%llx st=%lld iter=%lld pool=%llx/%zu",
-             gBestRS, gRSState, gRSIter, gRSPoolAddr, gRSPoolSize]);
-    logLine([NSString stringWithFormat:@"[DIAG] heap=%llx/%zu idleTicks=%d pr=%d prdice=%d rs=%d rsk=%d",
-             gHeapAddr, gHeapSize, gIdleTicks, gIdlePR, gIdlePRdice, gIdleRS, gIdleRSk]);
-    logLine([NSString stringWithFormat:@"[DIAG] ca=%d decoded=%d dice=%d predOk=%d predMiss=%d seedMatch=%d",
-             gCaSeen, gCaDecoded, gCaDice, gPredOk, gPredMiss, gSeedMatch]);
-    logLine([NSString stringWithFormat:@"[DIAG] vt188=%d vt198=%d overlay=%d",
-             gVt188Ok, gVt198Ok, gOverlayBuilt]);
-}
-
-static void diagEnvironment(void) {
-    NSDictionary *info = [NSBundle mainBundle].infoDictionary;
-    NSString *bid = info[@"CFBundleIdentifier"] ?: @"?";
-    NSString *ver = info[@"CFBundleShortVersionString"] ?: @"?";
-    NSString *build = info[@"CFBundleVersion"] ?: @"?";
-    NSString *osv = [UIDevice currentDevice].systemVersion ?: @"?";
-    struct utsname u;
-    uname(&u);
-    logLine([NSString stringWithFormat:@"[DIAG] ENV device=%s ios=%@ app=%@ %@(%@) images=%u",
-             u.machine, osv, bid, ver, build, _dyld_image_count()]);
-    diagPass([NSString stringWithFormat:@"bundle %@ v%@ (%@)", bid, ver, build]);
+    logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld", gRSState, gRSIter]);
 }
 
 static void installHooks(void) {
     if (gHooked) return;
-    gRegions = 0; gWritableRegions = 0; gRegionBytes = 0; gWritableBytes = 0;
     refreshRS();
-    diagPass([NSString stringWithFormat:@"regions readable=%d writable=%d bytes=%llu/%llu",
-              gRegions, gWritableRegions, gRegionBytes, gWritableBytes]);
-    if (gBestRS) diagPass([NSString stringWithFormat:@"RandomState st=%lld iter=%lld all=%d dice=%d rsk=%d",
-                           gRSState, gRSIter, gAllRS, gDiceRS, gIdleRSk]);
-    else diagFail(@"RandomState not found");
 
     gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0;
     walkRegions(cbStr, NO);
     walkRegions(cbCls, NO);
     for (int j = 0; j < gClsCnt; j++) checkClass(gCls[j]);
-    if (!gPRClass) { diagFail(@"PseudoRandom class not found"); gHooked = 1; return; }
-
-    walkRegions(cbInst, YES);
-    if (gHeapAddr) diagPass([NSString stringWithFormat:@"heap base=%llx size=%zu", gHeapAddr, gHeapSize]);
-    else diagWarn(@"heap region not set at install");
+    if (!gPRClass) { logLine(@"PRCLASS none"); gHooked = 1; return; }
 
     uint64_t v188 = 0, v198 = 0;
     readMem(gPRClass + 0x188, &v188, 8);
     readMem(gPRClass + 0x198, &v198, 8);
-    logLine([NSString stringWithFormat:@"VT188=%llx VT198=%llx", v188, v198]);
-    gVt188Ok = isCodePtr(v188);
-    gVt198Ok = isCodePtr(v198);
-    if (gVt188Ok) diagPass([NSString stringWithFormat:@"VT188 code ptr %llx", v188]);
-    else diagFail([NSString stringWithFormat:@"VT188 not a code ptr (%llx)", v188]);
-    if (gVt198Ok) diagPass([NSString stringWithFormat:@"VT198 code ptr %llx", v198]);
-    else diagFail([NSString stringWithFormat:@"VT198 not a code ptr (%llx)", v198]);
-
-    if (gVt188Ok) {
+    if (isCodePtr(v188)) {
         gOrig188 = v188;
         uint64_t ours = (uint64_t)(uintptr_t)&hook188;
-        BOOL ok = writeMem(gPRClass + 0x188, &ours, 8);
-        uint64_t back = 0;
-        readMem(gPRClass + 0x188, &back, 8);
-        logLine([NSString stringWithFormat:@"PATCH188 ok=%d back=%llx", ok, back]);
-        if (ok && back == ours) diagPass(@"PATCH188 verified");
-        else diagFail(@"PATCH188 not verified");
+        writeMem(gPRClass + 0x188, &ours, 8);
     }
-    if (gVt198Ok) {
+    if (isCodePtr(v198)) {
         gOrig198 = v198;
         uint64_t ours = (uint64_t)(uintptr_t)&hook198;
-        BOOL ok = writeMem(gPRClass + 0x198, &ours, 8);
-        uint64_t back = 0;
-        readMem(gPRClass + 0x198, &back, 8);
-        logLine([NSString stringWithFormat:@"PATCH198 ok=%d back=%llx", ok, back]);
-        if (ok && back == ours) diagPass(@"PATCH198 verified");
-        else diagFail(@"PATCH198 not verified");
+        writeMem(gPRClass + 0x198, &ours, 8);
     }
+    logLine([NSString stringWithFormat:@"HOOKED 188=%d 198=%d", gOrig188 ? 1 : 0, gOrig198 ? 1 : 0]);
     gHooked = 1;
 }
 
 static void scanAll(void) {
-    diagEnvironment();
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (!nm) continue;
         if (strstr(nm, "UnityFramework")) {
             gUFBase = (uint64_t)_dyld_get_image_header(i);
-            logLine([NSString stringWithFormat:@"UFBASE %llx", gUFBase]);
             break;
         }
     }
-    if (gUFBase) diagPass([NSString stringWithFormat:@"UnityFramework base %llx", gUFBase]);
-    else diagFail(@"UnityFramework base not found");
     installHooks();
-    if (gOverlayBuilt) diagPass(@"overlay built");
-    else diagWarn(@"overlay not built yet");
-    gInfo = @"done";
+    gInfo = @"ready";
     refreshUI();
-    diagSummary();
-}
-
-#pragma mark - idle scan
-
-static void idleScan(void) {
-    if (!gPRClass || !gHeapAddr || !gHeapSize) return;
-    long long t = nowMs();
-    if (t - gIdleMs < 2000) return;
-    gIdleMs = t;
-    gIdleTicks++;
-
-    int pr = 0, prdice = 0;
-    vm_offset_t data = 0;
-    mach_msg_type_number_t dsz = 0;
-    if (vm_read(mach_task_self(), (vm_address_t)gHeapAddr, (vm_size_t)gHeapSize, &data, &dsz) == KERN_SUCCESS) {
-        const uint8_t *base = (const uint8_t *)data;
-        for (size_t off = 0; off + 0x40 <= (size_t)dsz; off += 8) {
-            uint64_t v;
-            memcpy(&v, base + off, 8);
-            if (v != gPRClass) continue;
-            pr++;
-            uint64_t oa = gHeapAddr + off;
-            uint64_t qptr = 0;
-            uint32_t c = 0, i = 0, cnt = 0;
-            if (!readMem(oa + 0x20, &qptr, 8)) continue;
-            if (!readMem(oa + 0x28, &c, 4)) continue;
-            if (!readMem(oa + 0x2c, &i, 4)) continue;
-            if (!readMem(oa + 0x30, &cnt, 4)) continue;
-            if (i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
-            if (qptr < 0x100000000ULL) continue;
-            uint32_t Q[16];
-            if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
-            uint64_t seed = seedFromQ(Q);
-            if (!validSeed(seed, Q)) continue;
-            uint64_t k = seed ^ gRSSeed;
-            if (k >= (1ULL << 24)) continue;
-            prdice++;
-            int dup = 0;
-            for (int j = 0; j < gIdleN; j++) if (gIdleSeen[j] == oa) dup = 1;
-            if (!dup && gIdleN < 32) gIdleSeen[gIdleN++] = oa;
-            if (!dup) {
-                int d1 = 0, d2 = 0;
-                simulate(seed, gRSState, &d1, &d2);
-                logLine([NSString stringWithFormat:@"IDLEPR addr=%llx cnt=%u seed=%llu k=%llu st=%lld pred=%d,%d",
-                         oa, cnt, (unsigned long long)seed, (unsigned long long)k, gRSState, d1, d2]);
-            }
-        }
-        vm_deallocate(mach_task_self(), data, dsz);
-    }
-    gIdlePR = pr; gIdlePRdice = prdice;
-
-    int rs = 0, rsk = 0;
-    if (gRSPoolAddr && gRSPoolSize) {
-        vm_offset_t d2 = 0;
-        mach_msg_type_number_t ds2 = 0;
-        if (vm_read(mach_task_self(), (vm_address_t)gRSPoolAddr, (vm_size_t)gRSPoolSize, &d2, &ds2) == KERN_SUCCESS) {
-            const uint8_t *b2 = (const uint8_t *)d2;
-            for (size_t off = 0; off + 0x40 <= (size_t)ds2; off += 8) {
-                uint64_t v;
-                memcpy(&v, b2 + off, 8);
-                if (v < 0x10000ULL) continue;
-                int isCtx = 0;
-                for (int j = 0; j < gU16Cnt; j++) if (v == gU16[j]) isCtx = 1;
-                if (!isCtx) continue;
-                uint64_t obj = gRSPoolAddr + off - 0x10;
-                long long st = 0, it = 0;
-                unsigned long long sd = 0;
-                if (!readMem(obj + 0x18, &st, 8)) continue;
-                if (!readMem(obj + 0x20, &sd, 8)) continue;
-                if (!readMem(obj + 0x28, &it, 8)) continue;
-                if (st < 0 || st > 100000000LL || sd == 0) continue;
-                rs++;
-                uint64_t k = (uint64_t)sd ^ gRSSeed;
-                if (k != 0 && k < (1ULL << 24)) {
-                    rsk++;
-                    logLine([NSString stringWithFormat:@"IDLERS obj=%llx state=%lld seed=%llu iter=%lld k=%llu",
-                             obj, st, sd, it, (unsigned long long)k]);
-                }
-            }
-            vm_deallocate(mach_task_self(), d2, ds2);
-        }
-    }
-    gIdleRS = rs; gIdleRSk = rsk;
-
-    if ((gIdleTicks % 5) == 1)
-        logLine([NSString stringWithFormat:@"IDLE tick=%d pr=%d prdice=%d rs=%d rsk=%d st=%lld heap=%llx/%zu",
-                 gIdleTicks, pr, prdice, rs, rsk, gRSState, gHeapAddr, gHeapSize]);
 }
 
 #pragma mark - pref watcher
@@ -717,17 +444,7 @@ static void idleScan(void) {
 static void pollDefaults(void) {
     @try {
         flushBufs();
-        idleScan();
         NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
-        for (NSString *k in d) {
-            NSString *vs = [d[k] description];
-            if (vs.length > 160) vs = [[vs substringToIndex:160] stringByAppendingString:@"…"];
-            NSString *prev = gWatched[k];
-            if (!prev || ![prev isEqualToString:vs]) {
-                gWatched[k] = vs;
-                logLine([NSString stringWithFormat:@"PREF %@ = %@", k, vs]);
-            }
-        }
         NSInteger cur = [[NSUserDefaults standardUserDefaults] integerForKey:@"Times_Go_Button_Pressed_In_Session"];
         if (gLastGo < 0) gLastGo = (int)cur;
         else if (cur > gLastGo) {
@@ -737,11 +454,10 @@ static void pollDefaults(void) {
         } else if (cur < gLastGo) gLastGo = (int)cur;
         if (!gLoadedScan && [[d[@"Is_Game_Fully_Loaded"] description] isEqualToString:@"1"]) {
             gLoadedScan = YES;
-            logLine(@"LOADED -> scan");
             dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanAll(); });
         }
     } @catch (NSException *e) {
-        diagFail([NSString stringWithFormat:@"PREF exc %@", e.reason]);
+        logLine([NSString stringWithFormat:@"PREF exc %@", e.reason]);
     }
 }
 
@@ -819,7 +535,6 @@ static void pollCa(void) {
             if (![n.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
             if ([seen containsObject:n]) continue;
             [seen addObject:n];
-            gCaSeen++;
             NSString *full = [docs stringByAppendingPathComponent:n];
             NSData *d = [NSData dataWithContentsOfFile:full];
             if (!d.length) continue;
@@ -840,29 +555,16 @@ static void pollCa(void) {
                 }
             }
             if (k < 0) continue;
-            gCaDecoded++;
             NSMutableData *dec = [NSMutableData dataWithLength:dn];
             uint8_t *p = dec.mutableBytes;
             for (NSUInteger i = 0; i < dn; i++) p[i] = (uint8_t)(b[i] ^ k);
             int d1 = 0, d2 = 0;
             if (scanDice((const uint8_t *)dec.bytes + off, dn - (NSUInteger)off, 0, &d1, &d2)) {
-                gCaDice++;
-                logLine([NSString stringWithFormat:@"DICE %@ %d,%d", n, d1, d2]);
-                BOOL okp = (gNextA == d1 && gNextB == d2);
-                if (okp) gPredOk++; else gPredMiss++;
+                logLine([NSString stringWithFormat:@"DICE %d,%d", d1, d2]);
                 logLine([NSString stringWithFormat:@"CHK pred=%d,%d real=%d,%d %@",
-                         gNextA, gNextB, d1, d2, okp ? @"MATCH" : @"MISS"]);
-                for (int i = 0; i < gSeedRingN; i++) {
-                    int a = 0, b2 = 0;
-                    simulate(gSeedRing[i], gRSState, &a, &b2);
-                    if (a == d1 && b2 == d2) {
-                        gSeedMatch++;
-                        logLine([NSString stringWithFormat:@"SEEDMATCH seed=%llu st=%lld",
-                                 (unsigned long long)gSeedRing[i], gRSState]);
-                    }
-                }
+                         gNextA, gNextB, d1, d2,
+                         (gNextA == d1 && gNextB == d2) ? @"MATCH" : @"MISS"]);
                 gSeenN = 0;
-                gSeedRingN = 0;
                 gLastCapMs = 0;
                 dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
             }
@@ -892,14 +594,13 @@ static void startWatcher(void) {
 static void hookCloudKit(void) {
     @try {
         Class ck = NSClassFromString(@"CKContainer");
-        if (!ck) { diagSkip(@"CKContainer not present"); return; }
+        if (!ck) return;
         Method m = class_getClassMethod(ck, NSSelectorFromString(@"defaultContainer"));
         if (m) method_setImplementation(m, imp_implementationWithBlock(^id(id self) { return nil; }));
         Method m2 = class_getClassMethod(ck, NSSelectorFromString(@"containerWithIdentifier:"));
         if (m2) method_setImplementation(m2, imp_implementationWithBlock(^id(id self, id ident) { return nil; }));
-        logLine(@"CloudKit hooked");
     } @catch (NSException *e) {
-        diagFail([NSString stringWithFormat:@"CK exc %@", e.reason]);
+        logLine([NSString stringWithFormat:@"CK exc %@", e.reason]);
     }
 }
 
@@ -916,12 +617,9 @@ static void hookDeviceCheck(void) {
             if (ma) method_setImplementation(ma, imp_implementationWithBlock(^(id me, NSString *k, NSData *h, id c) {
                 logLine(@"DCAppAttest attestKey STALLED");
             }));
-            logLine(@"DCAppAttestService hooked (stall)");
-        } else {
-            diagSkip(@"DCAppAttestService not present");
         }
     } @catch (NSException *e) {
-        diagFail([NSString stringWithFormat:@"DC exc %@", e.reason]);
+        logLine([NSString stringWithFormat:@"DC exc %@", e.reason]);
     }
 }
 
@@ -937,77 +635,12 @@ static void setTrustPrefs(void) {
     }
 }
 
-#pragma mark - network
-
-static BOOL isInterestingHost(NSString *h) {
-    return [h containsString:@"withbuddies"] || [h containsString:@"tophat"];
-}
-
-static IMP o_ch, o_del, o_plain, o_sess, o_url_ch, o_url, o_up_ch, o_up;
-
-static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    NSString *h = req.URL.host ?: @"";
-    if (isInterestingHost(h))
-        logLine([NSString stringWithFormat:@"REQ[ch] %@ %@%@", req.HTTPMethod ?: @"?", h, shortPathOf(req.URL.path)]);
-    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, ch);
-}
-static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
-    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
-}
-static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
-    NSString *h = req.URL.host ?: @"";
-    if (isInterestingHost(h))
-        logLine([NSString stringWithFormat:@"REQ[plain] %@ %@%@", req.HTTPMethod ?: @"?", h, shortPathOf(req.URL.path)]);
-    return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
-}
-static id h_up_ch(id self, SEL _cmd, NSURLRequest *req, NSData *data, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    return ((id (*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))o_up_ch)(self, _cmd, req, data, ch);
-}
-static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
-    return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
-}
-static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
-    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, del, q);
-}
-static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
-    return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
-}
-static id h_url(id self, SEL _cmd, NSURL *url) {
-    return ((id (*)(id, SEL, NSURL *))o_url)(self, _cmd, url);
-}
-
-static void swizzle(Class c, SEL sel, IMP repl, IMP *store) {
-    Method m = class_getInstanceMethod(c, sel);
-    if (!m) return;
-    *store = method_getImplementation(m);
-    method_setImplementation(m, repl);
-}
-static void swizzleClass(Class c, SEL sel, IMP repl, IMP *store) {
-    Method m = class_getClassMethod(c, sel);
-    if (!m) return;
-    *store = method_getImplementation(m);
-    method_setImplementation(m, repl);
-}
-
-static void installNetHooks(void) {
-    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:completionHandler:), (IMP)h_ch, &o_ch);
-    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:delegate:), (IMP)h_del, &o_del);
-    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:), (IMP)h_plain, &o_plain);
-    swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:completionHandler:), (IMP)h_up_ch, &o_up_ch);
-    swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:), (IMP)h_up, &o_up);
-    swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
-    swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
-    swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
-    logLine(@"net hooks installed (observer)");
-}
-
 @interface MMBtn : NSObject
 - (void)copyTapped:(id)s;
 - (void)scanTapped:(id)s;
 @end
 @implementation MMBtn
 - (void)copyTapped:(id)s {
-    diagSummary();
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"golog.txt"];
     NSString *all = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
@@ -1015,7 +648,7 @@ static void installNetHooks(void) {
     updateLabel([NSString stringWithFormat:@"COPIED %lu", (unsigned long)all.length]);
 }
 - (void)scanTapped:(id)s {
-    logLine(@"USERSCAN tapped");
+    logLine(@"USERSCAN");
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
 }
 @end
@@ -1068,7 +701,7 @@ static void buildOverlay(void) {
         [gWin.rootViewController.view addSubview:gLabel];
 
         gStat = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, 320, 44)];
-        gStat.text = @"watching";
+        gStat.text = @"starting";
         gStat.textColor = UIColor.whiteColor;
         gStat.font = [UIFont boldSystemFontOfSize:12];
         gStat.textAlignment = NSTextAlignmentCenter;
@@ -1093,8 +726,6 @@ static void buildOverlay(void) {
         [s addTarget:gBtn action:@selector(scanTapped:) forControlEvents:UIControlEventTouchUpInside];
         [gWin.rootViewController.view addSubview:s];
 
-        gOverlayBuilt = YES;
-        logLine(@"overlay built");
         refreshUI();
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"overlay exc %@", e.reason]);
@@ -1103,10 +734,9 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE73 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE74 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
-    installNetHooks();
     setTrustPrefs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
