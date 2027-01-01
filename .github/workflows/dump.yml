@@ -5,124 +5,61 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: rel
+      - name: seedhunt
         run: |
-          python3 - <<'EOF'
-          MASK = 0xFFFFFFFF
-          M = 0x1d0a0f6e
+          cat > s.c <<'EOF'
+          #include <stdio.h>
+          #include <stdint.h>
 
-          def xs(s):
-              s ^= (s << 13) & MASK
-              s ^= (s >> 17)
-              s ^= (s << 5) & MASK
-              return s & MASK
+          #define MULT 0x1d0a0f6eU
 
-          def inv_xs(y):
-              x = y
-              x ^= (x << 5) & MASK
-              x ^= (x << 10) & MASK
-              x ^= (x << 20) & MASK
-              x ^= (x >> 17)
-              x ^= (x << 13) & MASK
-              x ^= (x << 26) & MASK
-              return x & MASK
+          static const uint32_t T76[16] = {
+              0xc4ba0a24,0x04057132,0x150c660b,0x52df0963,0xfb91fdbf,0xa34aa9bd,
+              0x2d36591b,0x02819e2b,0x266d748f,0xb94fcdfb,0x89953991,0x57b976b3,
+              0xafe1a252,0x7b05d44c,0x6bbe39c9,0x0d05fcf3};
+          static const uint32_t T78[16] = {
+              0xa757e276,0x81dcde0d,0x093dc24f,0x9eca2c1f,0xcba22f5f,0xd670350d,
+              0xcc5945a4,0xf8c54aa6,0xbf74ec4a,0xd0ab9d64,0x6e87aced,0xc63445ab,
+              0xeb03b293,0xf16c8743,0x54d255f4,0x735c3fdc};
 
-          def step(Q, c, i):
-              i = (i + 1) & 15
-              t = Q[i] * M + c
-              c = (t >> 32) & MASK
-              x = ((t & MASK) + c) & MASK
-              if c > x:
-                  c = (c + 1) & MASK
-                  x = (x + 1) & MASK
-              Q[i] = (0xFFFFFFFE - x) & MASK
-              return c, i
+          static void run(uint64_t seed, int n, uint32_t *Q, uint32_t *cout, uint32_t *iout) {
+              uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
+              for (int k = 0; k < 16; k++) {
+                  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                  Q[k] = s;
+              }
+              Q[15] = (uint32_t)((seed >> 32) ^ (seed & 0xFFFFFFFFu));
+              uint32_t c = 362436, i = 15;
+              for (int k = 0; k < n; k++) {
+                  i = (i + 1) & 15;
+                  uint64_t t = (uint64_t)Q[i] * MULT + c;
+                  c = (uint32_t)(t >> 32);
+                  uint32_t x = (uint32_t)t + c;
+                  if (c > x) { c++; x++; }
+                  Q[i] = 0xFFFFFFFEu - x;
+              }
+              *cout = c; *iout = i;
+          }
 
-          def inv_step(Q, c_after, i_after):
-              i = (i_after - 1) & 15
-              x_after = (0xFFFFFFFE - Q[i]) & MASK
-              out = []
-              for inc in (0, 1):
-                  c_raw = (c_after - inc) & MASK
-                  x_raw = (x_after - inc) & MASK
-                  if inc == 1 and not (c_raw > x_raw):
-                      continue
-                  if inc == 0 and (c_raw > x_raw):
-                      continue
-                  low = (x_raw - c_raw) & MASK
-                  t = (c_raw << 32) | low
-                  qprev = t // M
-                  cprev = t % M
-                  if qprev > 0xFFFFFFFF:
-                      continue
-                  out.append((qprev, cprev, i))
-              return out
-
-          def seeded(Q):
-              lo = inv_xs(Q[0])
-              hi = Q[15] ^ lo
-              seed = (hi << 32) | lo
-              Qv = [0] * 16
-              s = seed & MASK
-              for k in range(16):
-                  s = xs(s)
-                  Qv[k] = s
-              Qv[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
-              return (Qv == Q), seed
-
-          Q76 = [0xc4ba0a24,0x04057132,0x150c660b,0x52df0963,0xfb91fdbf,0xa34aa9bd,
-                 0x2d36591b,0x02819e2b,0x266d748f,0xb94fcdfb,0x89953991,0x57b976b3,
-                 0xafe1a252,0x7b05d44c,0x6bbe39c9,0x0d05fcf3]
-          c76, i76 = 137769913, 11
-
-          Q78 = [0xa757e276,0x81dcde0d,0x093dc24f,0x9eca2c1f,0xcba22f5f,0xd670350d,
-                 0xcc5945a4,0xf8c54aa6,0xbf74ec4a,0xd0ab9d64,0x6e87aced,0xc63445ab,
-                 0xeb03b293,0xf16c8743,0x54d255f4,0x735c3fdc]
-          c78, i78 = 203073432, 13
-
-          # is Q78 == step2(Q76)?
-          Q = Q76[:]
-          c, i = c76, i76
-          for _ in range(2):
-              c, i = step(Q, c, i)
-          print("Q78 == step2(Q76):", Q == Q78 and c == c78 and i == i78)
-          print("  got c=%d i=%d" % (c, i), "want c=%d i=%d" % (c78, i78))
-
-          # seeded check on Q76 / Q78 directly
-          print("Q76 seeded:", seeded(Q76))
-          print("Q78 seeded:", seeded(Q78))
-
-          # walk back from Q76 and Q78 looking for a seeded state
-          for nm, Q0, c0, i0 in (("Q76", Q76, c76, i76), ("Q78", Q78, c78, i78)):
-              states = [(Q0[:], c0, i0)]
-              found = False
-              for n in range(1, 400):
-                  nxt = []
-                  for Qs, cs, is_ in states:
-                      for qp, cp, ip in inv_step(Qs, cs, is_):
-                          Q2 = Qs[:]
-                          Q2[ip] = qp
-                          nxt.append((Q2, cp, ip))
-                  if not nxt:
-                      break
-                  states = nxt[:8]
-                  for Qs, cs, is_ in states:
-                      ok, seed = seeded(Qs)
-                      if ok:
-                          print("%s ORIGIN back=%d seed=%016x c=%d i=%d" % (nm, n, seed, cs, is_))
-                          found = True
-                  if found:
-                      break
-              if not found:
-                  print(nm, "no origin in 400")
-
-          print("=== dice around 74..79 from Q76 ===")
-          Q = Q76[:]
-          c, i = c76, i76
-          out = []
-          for k in range(4):
-              c, i = step(Q, c, i)
-              out.append(1 + ((Q[i] * 6) >> 32))
-          print(out)
-          print("DONE")
+          int main(void) {
+              uint64_t S = 18446744072600298928ULL;
+              uint32_t Q[16], c, i;
+              for (uint64_t k = 0; k < (1ULL << 24); k++) {
+                  for (int mode = 0; mode < 2; mode++) {
+                      uint64_t seed = mode ? (S + k) : (S ^ k);
+                      run(seed, 76, Q, &c, &i);
+                      int ok = (c == 137769913 && i == 11);
+                      if (ok) { for (int j = 0; j < 16; j++) if (Q[j] != T76[j]) { ok = 0; break; } }
+                      if (ok) printf("HIT76 mode=%d k=%llu seed=%llu\n", mode, (unsigned long long)k, (unsigned long long)seed);
+                      run(seed, 78, Q, &c, &i);
+                      ok = (c == 203073432 && i == 13);
+                      if (ok) { for (int j = 0; j < 16; j++) if (Q[j] != T78[j]) { ok = 0; break; } }
+                      if (ok) printf("HIT78 mode=%d k=%llu seed=%llu\n", mode, (unsigned long long)k, (unsigned long long)seed);
+                  }
+              }
+              printf("DONE\n");
+              return 0;
+          }
           EOF
+          gcc -O2 -o s s.c
+          ./s
