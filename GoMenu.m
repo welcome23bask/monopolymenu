@@ -187,6 +187,12 @@ static BOOL readMem(uint64_t addr, void *buf, size_t len) {
     return kr == KERN_SUCCESS && out == len;
 }
 
+static NSString *hexOf(const uint8_t *b, size_t n) {
+    NSMutableString *h = [NSMutableString stringWithCapacity:n * 2];
+    for (size_t i = 0; i < n; i++) [h appendFormat:@"%02x", b[i]];
+    return h;
+}
+
 #define NCLS 4
 static const char *gNeedles[NCLS] = {
     "StatefulRandom", "RandomState", "CappedRandomStateDecorator", "PseudoRandom"
@@ -200,12 +206,13 @@ static uint64_t gDiceStr[8];
 static int gDiceCnt;
 static uint64_t gDiceRefs[16];
 static int gDiceRefCnt;
-static unsigned long long gScanBytes;
+static unsigned long long gPassBytes;
 
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
 
 static void walkRegions(RegCB cb, BOOL writableOnly) {
     vm_address_t addr = 0;
+    unsigned long long scanned = 0;
     while (1) {
         vm_size_t size = 0;
         vm_region_basic_info_data_64_t info;
@@ -220,15 +227,16 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
         if (!(info.protection & VM_PROT_READ)) continue;
         if (writableOnly && !(info.protection & VM_PROT_WRITE)) continue;
         if (size < 0x1000) continue;
-        if (size > (vm_size_t)200 * 1024 * 1024) continue;
-        if (gScanBytes > 1500ULL * 1024 * 1024) break;
+        if (size > (vm_size_t)400 * 1024 * 1024) continue;
+        if (scanned > 2500ULL * 1024 * 1024) break;
         vm_offset_t data = 0;
         mach_msg_type_number_t dsz = 0;
         if (vm_read(mach_task_self(), region, (vm_size_t)size, &data, &dsz) != KERN_SUCCESS) continue;
-        gScanBytes += dsz;
+        scanned += dsz;
         cb((uint8_t *)data, (size_t)dsz, (uint64_t)region);
         vm_deallocate(mach_task_self(), data, dsz);
     }
+    gPassBytes = scanned;
 }
 
 static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
@@ -273,13 +281,16 @@ static void cbRef(uint8_t *base, size_t len, uint64_t ra) {
             for (int j = 0; j < gStrCnt[n]; j++) {
                 if (v != gStrAddrs[n][j]) continue;
                 if (gClsCnt[n] >= 8) continue;
-                uint64_t cp = ra + off - 0x10;
+                uint64_t loc = ra + off;
+                uint64_t cp = loc - 0x10;
                 int dup = 0;
                 for (int k = 0; k < gClsCnt[n]; k++) if (gClsPtrs[n][k] == cp) dup = 1;
-                if (!dup) {
-                    gClsPtrs[n][gClsCnt[n]++] = cp;
-                    logLine([NSString stringWithFormat:@"CLS %s ptr=%llx", gNeedles[n], cp]);
-                }
+                if (dup) continue;
+                gClsPtrs[n][gClsCnt[n]++] = cp;
+                logLine([NSString stringWithFormat:@"CLS %s loc=%llx ptr=%llx", gNeedles[n], loc, cp]);
+                uint8_t win[0x40];
+                if (readMem(loc - 0x20, win, sizeof(win)))
+                    logLine([NSString stringWithFormat:@"CLSWIN %llx %@", loc - 0x20, hexOf(win, 0x40)]);
             }
         }
         for (int j = 0; j < gDiceCnt; j++) {
@@ -292,11 +303,8 @@ static void cbRef(uint8_t *base, size_t len, uint64_t ra) {
             gDiceRefs[gDiceRefCnt++] = loc;
             logLine([NSString stringWithFormat:@"DREF addr=%llx", loc]);
             uint8_t win[0x80];
-            if (readMem(loc - 0x20, win, sizeof(win))) {
-                NSMutableString *hx = [NSMutableString string];
-                for (int k = 0; k < 0x80; k++) [hx appendFormat:@"%02x", win[k]];
-                logLine([NSString stringWithFormat:@"DWIN %llx %@", loc - 0x20, hx]);
-            }
+            if (readMem(loc - 0x20, win, sizeof(win)))
+                logLine([NSString stringWithFormat:@"DWIN %llx %@", loc - 0x20, hexOf(win, 0x80)]);
         }
     }
 }
@@ -312,11 +320,9 @@ static void cbObj(uint8_t *base, size_t len, uint64_t ra) {
                 if (gObjCnt[n] >= 10) continue;
                 gObjCnt[n]++;
                 uint64_t oa = ra + off;
-                NSMutableString *hx = [NSMutableString string];
                 size_t dn = (off + 0x80 <= len) ? 0x80 : (len - off);
-                for (size_t k = 0; k < dn; k++) [hx appendFormat:@"%02x", base[off + k]];
                 logLine([NSString stringWithFormat:@"OBJ %s #%d addr=%llx %@",
-                         gNeedles[n], gObjCnt[n], oa, hx]);
+                         gNeedles[n], gObjCnt[n], oa, hexOf(base + off, dn)]);
             }
         }
     }
@@ -327,21 +333,24 @@ static void scanForPR(void) {
     gScanBusy = 1;
     @try {
         for (int n = 0; n < NCLS; n++) { gStrCnt[n] = 0; gClsCnt[n] = 0; gObjCnt[n] = 0; }
-        gDiceCnt = 0; gDiceRefCnt = 0; gScanBytes = 0;
+        gDiceCnt = 0; gDiceRefCnt = 0;
         gScanInfo = @"scan: run";
         refreshPrediction();
 
         walkRegions(cbStr, NO);
-        logLine([NSString stringWithFormat:@"STRPASS bytes=%llu dice=%d", gScanBytes, gDiceCnt]);
+        logLine([NSString stringWithFormat:@"STRPASS bytes=%llu dice=%d", gPassBytes, gDiceCnt]);
 
         walkRegions(cbRef, NO);
-        logLine([NSString stringWithFormat:@"REFPASS bytes=%llu refs=%d", gScanBytes, gDiceRefCnt]);
+        logLine([NSString stringWithFormat:@"REFPASS bytes=%llu refs=%d cls=%d,%d,%d,%d",
+                 gPassBytes, gDiceRefCnt, gClsCnt[0], gClsCnt[1], gClsCnt[2], gClsCnt[3]]);
 
         walkRegions(cbObj, YES);
-        logLine([NSString stringWithFormat:@"OBJPASS bytes=%llu", gScanBytes]);
+        logLine([NSString stringWithFormat:@"OBJPASS bytes=%llu obj=%d,%d,%d,%d",
+                 gPassBytes, gObjCnt[0], gObjCnt[1], gObjCnt[2], gObjCnt[3]]);
 
-        gScanInfo = [NSString stringWithFormat:@"s%d c%d o%d d%d r%d",
-                     gStrCnt[0], gClsCnt[0], gObjCnt[0], gDiceCnt, gDiceRefCnt];
+        gScanInfo = [NSString stringWithFormat:@"cls%d obj%d ref%d",
+                     gClsCnt[0] + gClsCnt[1] + gClsCnt[2] + gClsCnt[3],
+                     gObjCnt[0] + gObjCnt[1] + gObjCnt[2] + gObjCnt[3], gDiceRefCnt];
         logLine([NSString stringWithFormat:@"SCAN done str=%d,%d,%d,%d cls=%d,%d,%d,%d obj=%d,%d,%d,%d dice=%d refs=%d",
                  gStrCnt[0], gStrCnt[1], gStrCnt[2], gStrCnt[3],
                  gClsCnt[0], gClsCnt[1], gClsCnt[2], gClsCnt[3],
@@ -662,7 +671,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE30 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE31 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
@@ -671,6 +680,6 @@ __attribute__((constructor)) static void start(void) {
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(0, 0), ^{ startWatcher(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
