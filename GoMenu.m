@@ -208,6 +208,49 @@ static void queueLine(const char *s, int len) {
     gQT = next;
 }
 
+static uint64_t gDecClass = 0;
+
+static void findDecor(uint64_t selfAddr) {
+    if (!gDecClass) return;
+    vm_address_t region = (vm_address_t)selfAddr;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    vm_region_flavor_t flavor = VM_REGION_BASIC_INFO_64;
+    mach_port_t objname = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &region, &size, flavor,
+                     (vm_region_info_t)&info, &count, &objname) != KERN_SUCCESS) return;
+    vm_offset_t data = 0;
+    mach_msg_type_number_t dsz = 0;
+    if (vm_read(mach_task_self(), region, size, &data, &dsz) != KERN_SUCCESS) return;
+    uint64_t *p = (uint64_t *)data;
+    size_t n = dsz / 8;
+    int found = 0;
+    for (size_t i = 0; i < n && !found; i++) {
+        if (p[i] != selfAddr) continue;
+        uint64_t fieldAddr = (uint64_t)region + i * 8;
+        if (fieldAddr < 0x20) continue;
+        uint64_t objBase = fieldAddr - 0x20;
+        uint64_t klass = 0;
+        if (!readMem(objBase, &klass, 8)) continue;
+        if (klass != gDecClass) continue;
+        uint64_t sp = 0;
+        if (!readMem(objBase + 0x18, &sp, 8) || sp < 0x10000ULL) continue;
+        long long s = 0, it = 0;
+        unsigned long long sd = 0;
+        if (!readMem(sp + 0x18, &s, 8)) continue;
+        if (!readMem(sp + 0x20, &sd, 8)) continue;
+        if (!readMem(sp + 0x28, &it, 8)) continue;
+        char tmp[256];
+        int nn = snprintf(tmp, sizeof(tmp), "DECOR2 st=%lld seed=%llu iter=%lld xor=%llu",
+                          s, sd, it, (unsigned long long)(sd ^ it));
+        queueLine(tmp, nn);
+        found = 1;
+    }
+    if (!found) queueLine("DECOR2 none", 11);
+    vm_deallocate(mach_task_self(), data, dsz);
+}
+
 static void captureSeed(void *self) {
     uint64_t a = (uint64_t)self;
     for (int i = 0; i < gSeenN; i++) if (gSeenSelf[i] == a) return;
@@ -248,6 +291,8 @@ static void captureSeed(void *self) {
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld", d1, d2, gRSState);
     queueLine(tmp, n);
 
+    if (first) findDecor(a);
+
     gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed; gLastFirst = first;
     if (first) { gNextA = d1; gNextB = d2; }
     refreshUI();
@@ -267,31 +312,6 @@ static uint32_t hook198(void *self, int a, int b) {
     return orig(self, a, b);
 }
 
-static uint64_t gDecNext = 0;
-
-static uint32_t hookDecNext(void *self) {
-    @try {
-        uint64_t sp = 0;
-        if (readMem((uint64_t)self + 0x18, &sp, 8) && sp > 0x10000ULL) {
-            long long s = 0, it = 0;
-            unsigned long long sd = 0;
-            if (readMem(sp + 0x18, &s, 8) && readMem(sp + 0x20, &sd, 8) && readMem(sp + 0x28, &it, 8)) {
-                static long long lastIt = -1;
-                if (it != lastIt) {
-                    lastIt = it;
-                    char tmp[256];
-                    int n = snprintf(tmp, sizeof(tmp), "DECOR st=%lld seed=%llu iter=%lld xor=%llu",
-                                     s, sd, it, (unsigned long long)(sd ^ it));
-                    queueLine(tmp, n);
-                }
-            }
-        }
-    } @catch (NSException *e) {}
-    uint32_t (*orig)(void *) = (uint32_t (*)(void *))gDecNext;
-    if (!orig) return 0;
-    return orig(self);
-}
-
 static void flushBufs(void) {
     while (gQH != gQT) {
         int h = gQH;
@@ -306,7 +326,6 @@ typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
 static uint64_t gPRStr[16]; static int gPRStrCnt;
 static uint64_t gCls[32]; static int gClsCnt;
 static uint64_t gPRClass = 0;
-static uint64_t gDecClass = 0;
 static uint64_t gU16[16]; static int gU16Cnt;
 static long long gBestSt = -1;
 
@@ -458,7 +477,7 @@ static void installHooks(void) {
     gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0; gDecClass = 0;
     walkRegions(cbStr, NO);
     walkRegions(cbCls, NO);
-    logLine([NSString stringWithFormat:@"STRN=%d CLSN=%d", gPRStrCnt, gClsCnt]);
+    logLine([NSString stringWithFormat:@"STRN=%d CLSN=%d base=%llx", gPRStrCnt, gClsCnt, gUFBase]);
     for (int j = 0; j < gClsCnt; j++) checkClass(gCls[j]);
     if (!gPRClass) { logLine(@"PRCLASS none"); gHooked = 1; return; }
 
@@ -476,37 +495,6 @@ static void installHooks(void) {
         writeMem(gPRClass + 0x198, &ours, 8);
     }
     logLine([NSString stringWithFormat:@"HOOKED 188=%d 198=%d", gOrig188 ? 1 : 0, gOrig198 ? 1 : 0]);
-
-    if (gDecClass) {
-        uint64_t realBase = 0;
-        if (isCodePtr(v188)) realBase = v188 - 0x2679110ULL;
-        if (!realBase) realBase = gUFBase;
-        uint64_t want = realBase + 0x267a830ULL;
-        logLine([NSString stringWithFormat:@"VTCHECK v188=%llx base=%llx want=%llx",
-                 v188, realBase, want]);
-        for (uint64_t off = 0x100; off < 0x400; off += 8) {
-            uint64_t v = 0;
-            readMem(gDecClass + off, &v, 8);
-            if (v == want) {
-                gDecNext = v;
-                uint64_t ours = (uint64_t)(uintptr_t)&hookDecNext;
-                writeMem(gDecClass + off, &ours, 8);
-                logLine([NSString stringWithFormat:@"DECHOOK off=%llx", off]);
-                break;
-            }
-        }
-        if (!gDecNext) {
-            for (uint64_t off = 0x100; off < 0x400; off += 8) {
-                uint64_t v = 0;
-                readMem(gDecClass + off, &v, 8);
-                if (isCodePtr(v))
-                    logLine([NSString stringWithFormat:@"DVT %llx %llx rva=%llx", off, v, v - realBase]);
-            }
-            logLine(@"DECHOOK not found");
-        }
-    } else {
-        logLine(@"DECCLASS none");
-    }
     gHooked = 1;
 }
 
@@ -829,7 +817,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE81 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE82 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
