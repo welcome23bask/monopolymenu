@@ -19,9 +19,11 @@ static NSMutableSet *gSeenCa;
 static NSMutableArray *gTable;
 static int gCaCount, gRollCount;
 static int gLastGo = -1;
-static BOOL gScanDone = NO;
-static int gNextA = 0, gNextB = 0;
-static unsigned long long gHitAddr = 0;
+static NSMutableArray *gCands;          // candidates from last scan
+static NSString *gNextStr;
+static unsigned long long gLockAddr = 0;
+static volatile int gScanBusy = 0;
+static int gSwap = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -37,7 +39,12 @@ static void logInit(void) {
     gWatched = [NSMutableDictionary new];
     gSeenCa = [NSMutableSet new];
     gTable = [NSMutableArray new];
+    gCands = [NSMutableArray new];
     gRollCount = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"MMRollCount"];
+    NSString *ts = [[NSUserDefaults standardUserDefaults] stringForKey:@"MMTable"];
+    if (ts.length) {
+        for (NSString *s in [ts componentsSeparatedByString:@"|"]) if (s.length) [gTable addObject:s];
+    }
 }
 
 static void logLine(NSString *s) {
@@ -71,11 +78,14 @@ static void updateStat(NSString *t, UIColor *c) {
 
 static void refreshPrediction(void) {
     NSString *next = @"?";
-    if (gNextA > 0 && gNextB > 0) next = [NSString stringWithFormat:@"%d,%d", gNextA, gNextB];
+    if (gNextStr.length) next = gNextStr;
     else if (gRollCount < (int)gTable.count) next = gTable[gRollCount];
     updateLabel([NSString stringWithFormat:@"NEXT: %@  (#%d)", next, gRollCount + 1]);
-    updateStat([NSString stringWithFormat:@"learned: %lu ca: %d pr: %@",
-                (unsigned long)gTable.count, gCaCount, gHitAddr ? @"hit" : @"-"], UIColor.whiteColor);
+    NSArray *c = nil;
+    @synchronized (gCands) { c = [gCands copy]; }
+    NSString *st = gLockAddr ? @"LOCKED" : (c.count ? @"unlocked" : @"-");
+    updateStat([NSString stringWithFormat:@"learned: %lu ca: %d cands: %lu %@",
+                (unsigned long)gTable.count, gCaCount, (unsigned long)c.count, st], UIColor.whiteColor);
 }
 
 #pragma mark - helpers
@@ -223,7 +233,10 @@ static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx, uint32_t *out) {
 }
 
 static void scanForPR(void) {
+    if (gScanBusy) { logLine(@"PSRSCAN skipped busy"); return; }
+    gScanBusy = 1;
     @try {
+        NSMutableArray *found = [NSMutableArray array];
         vm_address_t addr = 0;
         unsigned long long scanned = 0;
         int hits = 0;
@@ -259,33 +272,55 @@ static void scanForPR(void) {
                 memcpy(&c, base + off + 0x28, 4);
                 memcpy(&idx, base + off + 0x2c, 4);
                 if (idx > 15) continue;
-                if (c == 0) continue;
+                if (c == 0 || c > 0x1d0a0f70u) continue;
                 if (!classIsPseudoRandom(klass)) continue;
                 uint32_t Q[16];
                 if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
+                int nz = 0;
+                for (int z = 0; z < 16; z++) if (Q[z]) nz++;
+                if (nz < 8) continue;
                 uint32_t c2 = c, i2 = idx, o1 = 0, o2 = 0;
                 cmwcStep(Q, &c2, &i2, &o1);
                 cmwcStep(Q, &c2, &i2, &o2);
                 int d1 = 1 + (int)(((uint64_t)o1 * 6) >> 32);
                 int d2 = 1 + (int)(((uint64_t)o2 * 6) >> 32);
                 unsigned long long a = (unsigned long long)(region + off);
-                logLine([NSString stringWithFormat:@"PSR %llx q=%llx c=%u i=%u next=%d,%d",
-                         a, qptr, c, idx, d1, d2]);
-                gHitAddr = a;
-                if (d1 >= 1 && d1 <= 6 && d2 >= 1 && d2 <= 6) {
-                    gNextA = d1; gNextB = d2;
-                }
+                logLine([NSString stringWithFormat:@"PRCAND #%d addr=%llx q=%llx c=%u i=%u o1=%u o2=%u next=%d,%d rc=%d",
+                         hits, a, qptr, c, idx, o1, o2, d1, d2, gRollCount]);
+                NSMutableString *qs = [NSMutableString string];
+                for (int z = 0; z < 16; z++) [qs appendFormat:@"%08x ", Q[z]];
+                logLine([NSString stringWithFormat:@"PRQ #%d %@", hits, qs]);
+                [found addObject:@{@"addr": @(a), @"a": @(d1), @"b": @(d2), @"rc": @(gRollCount)}];
                 hits++;
-                if (hits >= 8) break;
+                if (hits >= 24) break;
             }
             vm_deallocate(mach_task_self(), data, dsz);
-            if (hits >= 8) break;
+            if (hits >= 24) break;
         }
-        logLine([NSString stringWithFormat:@"PSRSCAN done scanned=%llu hits=%d", scanned, hits]);
+        @synchronized (gCands) { gCands = found; }
+        NSString *nstr = nil;
+        if (gLockAddr) {
+            for (NSDictionary *cd in found) {
+                if ([cd[@"addr"] unsignedLongLongValue] == gLockAddr) {
+                    int a = [cd[@"a"] intValue], b = [cd[@"b"] intValue];
+                    nstr = [NSString stringWithFormat:@"%d,%d", gSwap ? b : a, gSwap ? a : b];
+                    break;
+                }
+            }
+            if (!nstr) logLine(@"PSR lock addr missing in new scan");
+        }
+        if (!nstr && found.count) {
+            NSDictionary *cd = found.firstObject;
+            nstr = [NSString stringWithFormat:@"%d,%d?", [cd[@"a"] intValue], [cd[@"b"] intValue]];
+        }
+        gNextStr = nstr;
+        logLine([NSString stringWithFormat:@"PSRSCAN done scanned=%llu hits=%d lock=%llx next=%@",
+                 scanned, hits, gLockAddr, nstr ?: @"?"]);
         refreshPrediction();
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"PSRSCAN exc %@", e.reason]);
     }
+    gScanBusy = 0;
 }
 
 #pragma mark - pref watcher
@@ -344,6 +379,27 @@ static void pollCa(void) {
             if (scanDice((const uint8_t *)dec.bytes + off, dec.length - (NSUInteger)off, 0, &d1, &d2)) {
                 NSString *pair = [NSString stringWithFormat:@"%d,%d", d1, d2];
                 logLine([NSString stringWithFormat:@"DICE %@ %@", n, pair]);
+
+                // match against the candidates computed after the previous roll
+                NSArray *cands = nil;
+                @synchronized (gCands) { cands = [gCands copy]; }
+                int mi = -1, mswap = 0;
+                unsigned long long maddr = 0;
+                for (NSUInteger ci = 0; ci < cands.count; ci++) {
+                    NSDictionary *cd = cands[ci];
+                    int ca1 = [cd[@"a"] intValue], cb1 = [cd[@"b"] intValue];
+                    if (ca1 == d1 && cb1 == d2) { mi = (int)ci; maddr = [cd[@"addr"] unsignedLongLongValue]; break; }
+                    if (ca1 == d2 && cb1 == d1 && mi < 0) { mi = (int)ci; mswap = 1; maddr = [cd[@"addr"] unsignedLongLongValue]; }
+                }
+                if (mi >= 0) {
+                    logLine([NSString stringWithFormat:@"MATCH%s cand#%d addr=%llx",
+                             mswap ? @"SWAP" : @"", mi, maddr]);
+                    gLockAddr = maddr;
+                    gSwap = mswap;
+                } else {
+                    logLine([NSString stringWithFormat:@"MATCH none cands=%lu", (unsigned long)cands.count]);
+                }
+
                 if (gRollCount >= 1) {
                     while ((int)gTable.count < gRollCount) [gTable addObject:@"?"];
                     gTable[gRollCount - 1] = pair;
@@ -351,12 +407,10 @@ static void pollCa(void) {
                     [[NSUserDefaults standardUserDefaults] synchronize];
                     logLine([NSString stringWithFormat:@"LEARN #%d = %@", gRollCount, pair]);
                 }
-                gNextA = 0; gNextB = 0;
-                if (!gScanDone && gTable.count >= 2) {
-                    gScanDone = YES;
-                    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
-                }
+                gNextStr = nil;
                 refreshPrediction();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
             }
         }
         for (NSString *n in gSeenCa.allObjects) {
@@ -514,6 +568,7 @@ static void installNetHooks(void) {
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN tapped");
     updateLabel(@"SCANNING");
+    gNextStr = nil;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
 @end
@@ -600,7 +655,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE28 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE29 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
