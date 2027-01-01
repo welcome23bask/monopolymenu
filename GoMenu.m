@@ -25,7 +25,6 @@ static NSString *gInfo;
 static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
-static volatile int gSeen = 0;
 static char gBuf[4][512];
 static volatile int gBufLen[4];
 
@@ -34,6 +33,10 @@ static long long gRSState = 0;
 static unsigned long long gRSSeed = 18446744072600298928ULL;
 static long long gRSIter = 1;
 static int gNextA = 0, gNextB = 0;
+
+static uint64_t gSeenSelf[8]; static int gSeenN = 0;
+static uint64_t gSeedRing[8]; static int gSeedRingN = 0;
+static volatile int gNeedRescan = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -181,32 +184,39 @@ static void putBuf(int slot, const char *s, int len) {
 }
 
 static void captureSeed(void *self) {
-    if (gSeen) return;
+    uint64_t a = (uint64_t)self;
+    for (int i = 0; i < gSeenN; i++) if (gSeenSelf[i] == a) return;
+    if (gSeenN < 8) gSeenSelf[gSeenN++] = a;
+    else {
+        for (int i = 1; i < 8; i++) gSeenSelf[i - 1] = gSeenSelf[i];
+        gSeenSelf[7] = a;
+    }
+
     uint64_t qptr = 0;
     uint32_t c = 0, i = 0, cnt = 0;
-    readMem((uint64_t)self + 0x20, &qptr, 8);
-    readMem((uint64_t)self + 0x28, &c, 4);
-    readMem((uint64_t)self + 0x2c, &i, 4);
-    readMem((uint64_t)self + 0x30, &cnt, 4);
+    readMem(a + 0x20, &qptr, 8);
+    readMem(a + 0x28, &c, 4);
+    readMem(a + 0x2c, &i, 4);
+    readMem(a + 0x30, &cnt, 4);
     if (cnt != 0 || qptr < 0x100000000ULL) return;
     uint32_t Q[16];
     if (!readMem(qptr + 0x20, Q, sizeof(Q))) return;
     uint64_t seed = seedFromQ(Q);
-    gSeen = 1;
+
+    if (gSeedRingN < 8) gSeedRing[gSeedRingN++] = seed;
+    else {
+        for (int k = 1; k < 8; k++) gSeedRing[k - 1] = gSeedRing[k];
+        gSeedRing[7] = seed;
+    }
 
     char tmp[512];
     int n = snprintf(tmp, sizeof(tmp),
-                     "NEWPR self=%llx c=%u i=%u seed=%llu Q0=%08x Q15=%08x",
-                     (unsigned long long)(uint64_t)self, c, i,
-                     (unsigned long long)seed, Q[0], Q[15]);
+                     "NEWPR self=%llx c=%u i=%u seed=%llu Q0=%08x Q15=%08x st=%lld",
+                     (unsigned long long)a, c, i,
+                     (unsigned long long)seed, Q[0], Q[15], gRSState);
     putBuf(0, tmp, n);
 
     long long st = gRSState;
-    if (gBestRS) {
-        long long s2 = 0;
-        if (readMem(gBestRS + 0x18, &s2, 8) && s2 >= 0 && s2 < 100000000LL) st = s2;
-    }
-    gRSState = st;
     int d1 = 0, d2 = 0;
     simulate(seed, st, &d1, &d2);
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu",
@@ -368,12 +378,16 @@ static void checkClass(uint64_t cp) {
     }
 }
 
-static void installHooks(void) {
-    if (gHooked) return;
+static void refreshRS(void) {
     gU16Cnt = 0; gBestRS = 0; gBestSt = -1;
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
     logLine([NSString stringWithFormat:@"RSSCAN best=%llx st=%lld iter=%lld", gBestRS, gRSState, gRSIter]);
+}
+
+static void installHooks(void) {
+    if (gHooked) return;
+    refreshRS();
 
     gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0;
     walkRegions(cbStr, NO);
@@ -549,8 +563,17 @@ static void pollCa(void) {
                 logLine([NSString stringWithFormat:@"CHK pred=%d,%d real=%d,%d %@",
                          gNextA, gNextB, d1, d2,
                          (gNextA == d1 && gNextB == d2) ? @"MATCH" : @"MISS"]);
-                gSeen = 0;
+                for (int i = 0; i < gSeedRingN; i++) {
+                    int a = 0, b2 = 0;
+                    simulate(gSeedRing[i], gRSState, &a, &b2);
+                    if (a == d1 && b2 == d2)
+                        logLine([NSString stringWithFormat:@"SEEDMATCH seed=%llu st=%lld",
+                                 (unsigned long long)gSeedRing[i], gRSState]);
+                }
+                gSeenN = 0;
+                gSeedRingN = 0;
                 gNextA = 0; gNextB = 0;
+                dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
             }
         }
     } @catch (NSException *e) {
@@ -699,7 +722,7 @@ static void installNetHooks(void) {
 }
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN tapped");
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanAll(); });
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
 }
 @end
 static MMBtn *gBtn;
@@ -785,7 +808,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE61 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE62 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
