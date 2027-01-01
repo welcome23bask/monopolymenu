@@ -185,6 +185,31 @@ static BOOL readMem(uint64_t addr, void *buf, size_t len) {
     return kr == KERN_SUCCESS && out == len;
 }
 
+static BOOL readCStr(uint64_t addr, char *buf, size_t max) {
+    if (addr < 0x100000000ULL) return NO;
+    if (!readMem(addr, buf, max - 1)) return NO;
+    buf[max - 1] = 0;
+    for (size_t i = 0; i < max; i++) {
+        if (buf[i] == 0) return i > 0;
+        if (buf[i] < 0x20 || buf[i] > 0x7e) return NO;
+    }
+    return NO;
+}
+
+static BOOL classIsPseudoRandom(uint64_t klass) {
+    if (klass < 0x100000000ULL) return NO;
+    char buf[128];
+    const uint64_t offs[4] = {0x10, 0x08, 0x18, 0x20};
+    for (int i = 0; i < 4; i++) {
+        uint64_t nameptr = 0;
+        if (!readMem(klass + offs[i], &nameptr, 8)) continue;
+        if (readCStr(nameptr, buf, sizeof(buf))) {
+            if (strstr(buf, "PseudoRandom") != NULL) return YES;
+        }
+    }
+    return NO;
+}
+
 static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx, uint32_t *out) {
     uint32_t i = (*idx + 1) & 15;
     uint64_t t = (uint64_t)Q[i] * 0x1d0a0f6eULL + (uint64_t)(*c);
@@ -214,36 +239,38 @@ static void scanForPR(void) {
             if (kr != KERN_SUCCESS) break;
             addr = region + size;
             if (!(info.protection & VM_PROT_READ)) continue;
-            if (size < 64 || size > (vm_size_t)200 * 1024 * 1024) continue;
+            if (size < 0x40 || size > (vm_size_t)200 * 1024 * 1024) continue;
             if (scanned > 1200ULL * 1024 * 1024) break;
             vm_offset_t data = 0;
             mach_msg_type_number_t dsz = 0;
             if (vm_read(mach_task_self(), region, (vm_size_t)size, &data, &dsz) != KERN_SUCCESS) continue;
             scanned += size;
             const uint8_t *base = (const uint8_t *)data;
-            for (size_t off = 8; off + 8 <= (size_t)dsz; off += 4) {
-                uint32_t v;
-                memcpy(&v, base + off, 4);
-                if (v != 362436u) continue;
-                uint32_t idx;
-                memcpy(&idx, base + off + 4, 4);
-                if (idx > 15) continue;
-                uint64_t qptr;
-                memcpy(&qptr, base + off - 8, 8);
+            for (size_t off = 0; off + 0x40 <= (size_t)dsz; off += 8) {
+                uint64_t klass = 0, qptr = 0;
+                memcpy(&klass, base + off, 8);
+                if (klass < 0x100000000ULL) continue;
+                memcpy(&qptr, base + off + 0x20, 8);
                 if (qptr < 0x100000000ULL) continue;
-                uint32_t hdr[2];
-                if (!readMem(qptr + 0x18, hdr, 8)) continue;
-                if (hdr[0] != 16) continue;
+                uint32_t arrlen = 0;
+                if (!readMem(qptr + 0x18, &arrlen, 4)) continue;
+                if (arrlen != 16) continue;
+                uint32_t c = 0, idx = 0;
+                memcpy(&c, base + off + 0x28, 4);
+                memcpy(&idx, base + off + 0x2c, 4);
+                if (idx > 15) continue;
+                if (c == 0) continue;
+                if (!classIsPseudoRandom(klass)) continue;
                 uint32_t Q[16];
                 if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
-                uint32_t c = v, i2 = idx;
-                uint32_t out1, out2;
-                cmwcStep(Q, &c, &i2, &out1);
-                cmwcStep(Q, &c, &i2, &out2);
-                int d1 = 1 + (int)(((uint64_t)out1 * 6) >> 32);
-                int d2 = 1 + (int)(((uint64_t)out2 * 6) >> 32);
-                unsigned long long a = (unsigned long long)(region + off - 8);
-                logLine([NSString stringWithFormat:@"PSR %llx q=%llx i=%u next=%d,%d", a, qptr, idx, d1, d2]);
+                uint32_t c2 = c, i2 = idx, o1 = 0, o2 = 0;
+                cmwcStep(Q, &c2, &i2, &o1);
+                cmwcStep(Q, &c2, &i2, &o2);
+                int d1 = 1 + (int)(((uint64_t)o1 * 6) >> 32);
+                int d2 = 1 + (int)(((uint64_t)o2 * 6) >> 32);
+                unsigned long long a = (unsigned long long)(region + off);
+                logLine([NSString stringWithFormat:@"PSR %llx q=%llx c=%u i=%u next=%d,%d",
+                         a, qptr, c, idx, d1, d2]);
                 gHitAddr = a;
                 if (d1 >= 1 && d1 <= 6 && d2 >= 1 && d2 <= 6) {
                     gNextA = d1; gNextB = d2;
@@ -325,7 +352,7 @@ static void pollCa(void) {
                     logLine([NSString stringWithFormat:@"LEARN #%d = %@", gRollCount, pair]);
                 }
                 gNextA = 0; gNextB = 0;
-                if (!gScanDone && gTable.count >= 4) {
+                if (!gScanDone && gTable.count >= 2) {
                     gScanDone = YES;
                     dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
                 }
@@ -573,7 +600,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE27 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE28 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
