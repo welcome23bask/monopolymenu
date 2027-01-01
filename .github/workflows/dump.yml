@@ -22,15 +22,14 @@ jobs:
           URL=https://github.com/c01ns/Il2CppDumper/releases/download/v39.1/Il2CppDumper-win-x64-net8-v39.1.zip
           curl -sL -o dumper.zip "$URL"
           unzip -q -o dumper.zip -d dumper
-          find dumper -maxdepth 2 -type f | head -20
-          DLL=$(find dumper -name "Il2CppDumper.dll" | head -1)
-          echo "DLL=[$DLL]"
-          dotnet "$DLL" "$BIN" "$META" out 2>&1 | tail -40 || true
-          ls -la out 2>&1 || true
+          dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out 2>&1 | tail -30 || true
+          echo "--- where did it write ---"
+          find . -name "dump.cs" -o -name "script.json" -o -name "il2cpp.h" | head -20
+          ls -la
 
       - name: classes
         run: |
-          D=$(find out -name dump.cs 2>/dev/null | head -1)
+          D=$(find . -name dump.cs 2>/dev/null | head -1)
           echo "dump.cs=[$D]"
           if [ -z "$D" ]; then echo "NO DUMP.CS"; exit 0; fi
           grep -n "class CappedRandomStateDecorator" -A 60 "$D" | head -90
@@ -49,10 +48,11 @@ jobs:
           import capstone
 
           BIN = os.environ.get("BIN")
-          D = glob.glob("out/**/dump.cs", recursive=True)
+          D = glob.glob("**/dump.cs", recursive=True)
           if not D:
               print("no dump.cs"); raise SystemExit
           txt = open(D[0], encoding="utf-8", errors="ignore").read()
+          print("dump.cs:", D[0], len(txt))
 
           def methods(name):
               i = txt.find("class " + name)
