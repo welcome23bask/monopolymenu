@@ -50,7 +50,7 @@ static int gRSN = 0;
 
 static uint64_t gDecClass = 0;
 static uint64_t gFacClass = 0;
-static uint64_t gOrigFacCtx = 0, gOrigFacOff = 0;
+static uint64_t gOrigFac4 = 0, gOrigFac5 = 0, gOrigFac6 = 0, gOrigFac7 = 0;
 static void findDecorAsync(uint64_t selfAddr);
 
 static long long nowMs(void) {
@@ -294,26 +294,50 @@ static uint32_t hook198(void *self, int a, int b) {
     return orig(self, a, b);
 }
 
-static void *hookFacCtx(void *self, void *ctx) {
+static void *hookFac4(void *self, void *ctx) {
     @try {
         NSString *s = il2str(ctx);
         char tmp[256];
-        int n = snprintf(tmp, sizeof(tmp), "FACCTX %s", s.UTF8String);
+        int n = snprintf(tmp, sizeof(tmp), "FAC4 %s", s.UTF8String);
         queueLine(tmp, n);
     } @catch (NSException *e) {}
-    void *(*orig)(void *, void *) = (void *(*)(void *, void *))gOrigFacCtx;
+    void *(*orig)(void *, void *) = (void *(*)(void *, void *))gOrigFac4;
     if (!orig) return 0;
     return orig(self, ctx);
 }
 
-static void *hookFacCtxOff(void *self, void *ctx, int offset) {
+static void *hookFac5(void *self, void *ctx, int offset) {
     @try {
         NSString *s = il2str(ctx);
         char tmp[256];
-        int n = snprintf(tmp, sizeof(tmp), "FACOFF %s offset=%d", s.UTF8String, offset);
+        int n = snprintf(tmp, sizeof(tmp), "FAC5 %s offset=%d", s.UTF8String, offset);
         queueLine(tmp, n);
     } @catch (NSException *e) {}
-    void *(*orig)(void *, void *, int) = (void *(*)(void *, void *, int))gOrigFacOff;
+    void *(*orig)(void *, void *, int) = (void *(*)(void *, void *, int))gOrigFac5;
+    if (!orig) return 0;
+    return orig(self, ctx, offset);
+}
+
+static void *hookFac6(void *self, void *ctx) {
+    @try {
+        NSString *s = il2str(ctx);
+        char tmp[256];
+        int n = snprintf(tmp, sizeof(tmp), "FAC6 %s", s.UTF8String);
+        queueLine(tmp, n);
+    } @catch (NSException *e) {}
+    void *(*orig)(void *, void *) = (void *(*)(void *, void *))gOrigFac6;
+    if (!orig) return 0;
+    return orig(self, ctx);
+}
+
+static void *hookFac7(void *self, void *ctx, int offset) {
+    @try {
+        NSString *s = il2str(ctx);
+        char tmp[256];
+        int n = snprintf(tmp, sizeof(tmp), "FAC7 %s offset=%d", s.UTF8String, offset);
+        queueLine(tmp, n);
+    } @catch (NSException *e) {}
+    void *(*orig)(void *, void *, int) = (void *(*)(void *, void *, int))gOrigFac7;
     if (!orig) return 0;
     return orig(self, ctx, offset);
 }
@@ -528,6 +552,21 @@ static void refreshRS(void) {
     refreshUI();
 }
 
+static void patchSlot(uint64_t cp, uint64_t off, uint64_t want, uint64_t *orig, void *hook, const char *tag) {
+    uint64_t v = 0;
+    readMem(cp + off, &v, 8);
+    if (v != want) {
+        logLine([NSString stringWithFormat:@"%s off=%llx want=%llx got=%llx SKIP", tag, off, want, v]);
+        return;
+    }
+    *orig = v;
+    uint64_t ours = (uint64_t)(uintptr_t)hook;
+    BOOL ok = writeMem(cp + off, &ours, 8);
+    uint64_t back = 0;
+    readMem(cp + off, &back, 8);
+    logLine([NSString stringWithFormat:@"%s off=%llx write=%d back=%llx", tag, off, ok, back]);
+}
+
 static void installHooks(void) {
     if (gHooked) return;
     refreshRS();
@@ -554,10 +593,6 @@ static void installHooks(void) {
     }
     logLine([NSString stringWithFormat:@"HOOKED 188=%d 198=%d", gOrig188 ? 1 : 0, gOrig198 ? 1 : 0]);
 
-    uint64_t wantCtx = gUFBase + 0x267bd58ULL;
-    uint64_t wantOff = gUFBase + 0x267be8cULL;
-    logLine([NSString stringWithFormat:@"VTCHECK base=%llx ctx=%llx off=%llx", gUFBase, wantCtx, wantOff]);
-
     for (int j = 0; j < gClsCnt; j++) {
         uint64_t cp = gCls[j];
         if (!looksLikeClass(cp)) continue;
@@ -567,24 +602,11 @@ static void installHooks(void) {
         if (!readCStrAt(np, nm, sizeof(nm))) continue;
         if (strcmp(nm, "StatefulRandomFactory") != 0) continue;
         gFacClass = cp;
-        uint64_t v = 0;
-        readMem(cp + 0x198, &v, 8);
-        if (v == wantCtx) {
-            gOrigFacCtx = v;
-            uint64_t ours = (uint64_t)(uintptr_t)&hookFacCtx;
-            writeMem(cp + 0x198, &ours, 8);
-            logLine([NSString stringWithFormat:@"FACHOOK ctx cls=%llx off=198", cp]);
-        }
-        v = 0;
-        readMem(cp + 0x1a8, &v, 8);
-        if (v == wantOff) {
-            gOrigFacOff = v;
-            uint64_t ours = (uint64_t)(uintptr_t)&hookFacCtxOff;
-            writeMem(cp + 0x1a8, &ours, 8);
-            logLine([NSString stringWithFormat:@"FACHOOK off cls=%llx off=1a8", cp]);
-        }
+        patchSlot(cp, 0x178, gUFBase + 0x267bb24ULL, &gOrigFac4, (void *)&hookFac4, "FAC4");
+        patchSlot(cp, 0x188, gUFBase + 0x267bc24ULL, &gOrigFac5, (void *)&hookFac5, "FAC5");
+        patchSlot(cp, 0x198, gUFBase + 0x267bd58ULL, &gOrigFac6, (void *)&hookFac6, "FAC6");
+        patchSlot(cp, 0x1a8, gUFBase + 0x267be8cULL, &gOrigFac7, (void *)&hookFac7, "FAC7");
     }
-    if (!gOrigFacCtx && !gOrigFacOff) logLine(@"FACHOOK none");
     gHooked = 1;
 }
 
@@ -907,7 +929,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE89 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE90 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
