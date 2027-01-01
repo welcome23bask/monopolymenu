@@ -9,7 +9,6 @@ jobs:
       - name: ipa
         run: |
           curl -sL -o app.ipa https://github.com/welcome23bask/monopolymenu/releases/download/go-98/final.ipa
-          ls -la app.ipa
           unzip -q -o app.ipa -d app
           BIN=$(find app -name UnityFramework -type f | head -1)
           META=$(find app -name global-metadata.dat | head -1)
@@ -20,23 +19,14 @@ jobs:
           ls -la "$BIN" "$META" 2>&1 || true
 
       - name: dumper
+        env:
+          DOTNET_ROLL_FORWARD: LatestMajor
         run: |
-          curl -s https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest \
-            | python3 -c "import sys,json;d=json.load(sys.stdin);print('TAG',d['tag_name']);[print(a['name'],a['browser_download_url']) for a in d['assets']]"
-          URL=$(curl -s https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest \
-            | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['assets'][0]['browser_download_url'])")
-          echo "URL=$URL"
+          URL=https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net6-v6.7.46.zip
           curl -sL -o dumper.zip "$URL"
-          ls -la dumper.zip
           unzip -q -o dumper.zip -d dumper
-          find dumper -maxdepth 3 -type f | head -40
-          echo "--- dotnet ---"
-          which dotnet || echo "NO DOTNET"
-          dotnet --version 2>&1 || true
-          DLL=$(find dumper -name "Il2CppDumper.dll" | head -1)
-          echo "DLL=[$DLL]"
           echo "--- run ---"
-          dotnet "$DLL" "$BIN" "$META" out 2>&1 | tail -30 || true
+          dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out 2>&1 | tail -40 || true
           ls -la out 2>&1 || true
 
       - name: classes
@@ -51,3 +41,96 @@ jobs:
           grep -n "class RandomState" -A 40 "$D" | head -60
           echo "-----"
           grep -n "class PseudoRandom" -A 40 "$D" | head -60
+
+      - name: disasm
+        run: |
+          pip install capstone --quiet
+          python3 - <<'PY'
+          import os, glob, struct, re
+          import capstone
+
+          BIN = os.environ.get("BIN")
+          D = glob.glob("out/**/dump.cs", recursive=True)
+          if not D:
+              print("no dump.cs"); raise SystemExit
+          txt = open(D[0], encoding="utf-8", errors="ignore").read()
+
+          def methods(name):
+              i = txt.find("class " + name)
+              if i < 0: return []
+              seg = txt[i:i+30000]
+              cut = seg.find("\n\t// Namespace:")
+              if cut > 0: seg = seg[:cut]
+              return re.findall(r"// RVA: (0x[0-9A-Fa-f]+)[^\n]*\n\s*([^\n{]+)", seg)
+
+          d = open(BIN, "rb").read()
+          magic = struct.unpack_from("<I", d, 0)[0]
+          base = 0
+          if magic == 0xCAFEBABE:
+              n = struct.unpack_from(">I", d, 4)[0]
+              for i in range(n):
+                  ct, cs, fo, sz, al = struct.unpack_from(">IIIII", d, 8 + i*20)
+                  if ct == 0x0100000C:
+                      base = fo; break
+              magic = struct.unpack_from("<I", d, base)[0]
+          segs = []
+          if magic == 0xFEEDFACF:
+              ncmds = struct.unpack_from("<I", d, base + 16)[0]
+              p = base + 32
+              for _ in range(ncmds):
+                  cmd, cmdsz = struct.unpack_from("<II", d, p)
+                  if cmd == 0x19:
+                      nm = d[p+8:p+24].split(b"\0")[0].decode()
+                      vm, vs, fo, fs = struct.unpack_from("<QQQQ", d, p+24)
+                      segs.append((nm, vm, vs, fo, fs))
+                  p += cmdsz
+          def off(rva):
+              for nm, vm, vs, fo, fs in segs:
+                  if vm <= rva < vm + vs: return fo + (rva - vm)
+              va = rva + 0x100000000
+              for nm, vm, vs, fo, fs in segs:
+                  if vm <= va < vm + vs: return fo + (va - vm)
+              return None
+
+          md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+
+          for nm in ("CappedRandomStateDecorator", "RandomState"):
+              ms = methods(nm)
+              print("###", nm, "methods:", len(ms))
+              for rva, sig in ms[:20]:
+                  print("   ", rva, sig.strip()[:100])
+
+          ms = methods("CappedRandomStateDecorator")
+          ctor = [r for r, s in ms if ".ctor" in s]
+          print("ctor rvas:", ctor)
+          for r in ctor[:2]:
+              a = int(r, 16)
+              o = off(a)
+              print("\n--- ctor", hex(a), "---")
+              if o is None:
+                  print("  no offset"); continue
+              for ins in md.disasm(d[o:o+0x120], a):
+                  print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
+
+          for r in ctor[:2]:
+              tgt = int(r, 16)
+              hits = []
+              for nm, vm, vs, fo, fs in segs:
+                  if nm != "__TEXT": continue
+                  blob = d[fo:fo+fs]
+                  for i in range(0, len(blob)-4, 4):
+                      w = struct.unpack_from("<I", blob, i)[0]
+                      if (w & 0xFC000000) != 0x94000000: continue
+                      imm = w & 0x03FFFFFF
+                      if imm & 0x02000000: imm -= 0x04000000
+                      if vm + i + imm*4 == tgt:
+                          hits.append(vm + i)
+              print("\n### callers of", hex(tgt), ":", len(hits))
+              for h in hits[:6]:
+                  o = off(h - 0x40)
+                  print("--- around", hex(h), "---")
+                  if o is None: continue
+                  for ins in md.disasm(d[o:o+0xA0], h - 0x40):
+                      print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
+          print("DONE")
+          PY
