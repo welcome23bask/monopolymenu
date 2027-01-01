@@ -48,6 +48,9 @@ typedef struct { uint64_t addr; long long st; unsigned long long sd; long long i
 static RSRec gRSList[48];
 static int gRSN = 0;
 
+static uint64_t gDecClass = 0;
+static void findDecorAsync(uint64_t selfAddr);
+
 static long long nowMs(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -208,49 +211,6 @@ static void queueLine(const char *s, int len) {
     gQT = next;
 }
 
-static uint64_t gDecClass = 0;
-
-static void findDecor(uint64_t selfAddr) {
-    if (!gDecClass) return;
-    vm_address_t region = (vm_address_t)selfAddr;
-    vm_size_t size = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    vm_region_flavor_t flavor = VM_REGION_BASIC_INFO_64;
-    mach_port_t objname = MACH_PORT_NULL;
-    if (vm_region_64(mach_task_self(), &region, &size, flavor,
-                     (vm_region_info_t)&info, &count, &objname) != KERN_SUCCESS) return;
-    vm_offset_t data = 0;
-    mach_msg_type_number_t dsz = 0;
-    if (vm_read(mach_task_self(), region, size, &data, &dsz) != KERN_SUCCESS) return;
-    uint64_t *p = (uint64_t *)data;
-    size_t n = dsz / 8;
-    int found = 0;
-    for (size_t i = 0; i < n && !found; i++) {
-        if (p[i] != selfAddr) continue;
-        uint64_t fieldAddr = (uint64_t)region + i * 8;
-        if (fieldAddr < 0x20) continue;
-        uint64_t objBase = fieldAddr - 0x20;
-        uint64_t klass = 0;
-        if (!readMem(objBase, &klass, 8)) continue;
-        if (klass != gDecClass) continue;
-        uint64_t sp = 0;
-        if (!readMem(objBase + 0x18, &sp, 8) || sp < 0x10000ULL) continue;
-        long long s = 0, it = 0;
-        unsigned long long sd = 0;
-        if (!readMem(sp + 0x18, &s, 8)) continue;
-        if (!readMem(sp + 0x20, &sd, 8)) continue;
-        if (!readMem(sp + 0x28, &it, 8)) continue;
-        char tmp[256];
-        int nn = snprintf(tmp, sizeof(tmp), "DECOR2 st=%lld seed=%llu iter=%lld xor=%llu",
-                          s, sd, it, (unsigned long long)(sd ^ it));
-        queueLine(tmp, nn);
-        found = 1;
-    }
-    if (!found) queueLine("DECOR2 none", 11);
-    vm_deallocate(mach_task_self(), data, dsz);
-}
-
 static void captureSeed(void *self) {
     uint64_t a = (uint64_t)self;
     for (int i = 0; i < gSeenN; i++) if (gSeenSelf[i] == a) return;
@@ -291,7 +251,7 @@ static void captureSeed(void *self) {
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld", d1, d2, gRSState);
     queueLine(tmp, n);
 
-    if (first) findDecor(a);
+    if (first) dispatch_async(dispatch_get_global_queue(0, 0), ^{ findDecorAsync(a); });
 
     gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed; gLastFirst = first;
     if (first) { gNextA = d1; gNextB = d2; }
@@ -355,6 +315,46 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
         cb((uint8_t *)data, (size_t)dsz, (uint64_t)region);
         vm_deallocate(mach_task_self(), data, dsz);
     }
+}
+
+static uint64_t gFindTarget = 0;
+static int gFindDone = 0;
+
+static void cbFind(uint8_t *base, size_t len, uint64_t ra) {
+    if (gFindDone) return;
+    uint64_t *p = (uint64_t *)base;
+    size_t n = len / 8;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] != gFindTarget) continue;
+        uint64_t fieldAddr = ra + (uint64_t)i * 8;
+        if (fieldAddr < 0x20) continue;
+        uint64_t objBase = fieldAddr - 0x20;
+        uint64_t klass = 0;
+        if (!readMem(objBase, &klass, 8)) continue;
+        uint64_t sp = 0;
+        if (!readMem(objBase + 0x18, &sp, 8) || sp < 0x10000ULL) continue;
+        long long s = 0, it = 0;
+        unsigned long long sd = 0;
+        if (!readMem(sp + 0x18, &s, 8)) continue;
+        if (!readMem(sp + 0x20, &sd, 8)) continue;
+        if (!readMem(sp + 0x28, &it, 8)) continue;
+        if (sd != gRSSeed) continue;
+        char tmp[256];
+        int nn = snprintf(tmp, sizeof(tmp),
+                          "DECOR2 st=%lld seed=%llu iter=%lld xor=%llu cls=%llx obj=%llx",
+                          s, sd, it, (unsigned long long)(sd ^ it), klass, objBase);
+        queueLine(tmp, nn);
+        gFindDone = 1;
+        return;
+    }
+}
+
+static void findDecorAsync(uint64_t selfAddr) {
+    if (!gDecClass) { queueLine("DECOR2 nodec", 11); return; }
+    gFindTarget = selfAddr;
+    gFindDone = 0;
+    walkRegions(cbFind, NO);
+    if (!gFindDone) queueLine("DECOR2 none", 11);
 }
 
 static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
@@ -817,7 +817,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE82 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE83 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
