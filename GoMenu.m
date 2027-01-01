@@ -25,7 +25,7 @@ static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
 
-static char gQ[32][512];
+static char gQ[16][512];
 static volatile int gQH = 0, gQT = 0;
 
 static uint64_t gBestRS = 0;
@@ -39,19 +39,8 @@ static long long gLastCapMs = 0;
 
 static int gCaCount = 0;
 static int gCapCount = 0;
-static long long gLastNewMs = 0;
 static int gLastA = 0, gLastB = 0;
 static unsigned long long gLastK = 0;
-static int gLastFirst = 0;
-
-typedef struct { uint64_t addr; long long st; unsigned long long sd; long long it; } RSRec;
-static RSRec gRSList[64];
-static int gRSN = 0;
-
-static uint64_t gDecClass = 0;
-static uint64_t gFacClass = 0;
-static uint64_t gOrigFac4 = 0, gOrigFac5 = 0, gOrigFac6 = 0, gOrigFac7 = 0;
-static void findDecorAsync(uint64_t selfAddr);
 
 static long long nowMs(void) {
     struct timeval tv;
@@ -100,8 +89,7 @@ static void refreshUI(void) {
     NSString *st = [NSString stringWithFormat:@"st%lld cap=%d ca=%d %@",
                     gRSState, gCapCount, gCaCount, gInfo ?: @"-"];
     NSString *lt = gCapCount ?
-        [NSString stringWithFormat:@"LAST %d,%d k=%llu ca=%d %@",
-         gLastA, gLastB, gLastK, gCaCount, gLastFirst ? @"FIRST" : @"-"] : @"LAST -";
+        [NSString stringWithFormat:@"LAST %d,%d k=%llu", gLastA, gLastB, gLastK] : @"LAST -";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gLabel) gLabel.text = [@"NEXT: " stringByAppendingString:n];
         if (gStat) { gStat.text = st; gStat.textColor = UIColor.whiteColor; }
@@ -141,26 +129,6 @@ static BOOL isCodePtr(uint64_t v) {
     if (v < gUFBase) return NO;
     if (v > gUFBase + 0x8000000ULL) return NO;
     return YES;
-}
-
-static BOOL looksLikeClass(uint64_t cp) {
-    int n = 0;
-    for (uint64_t o = 0x100; o < 0x400; o += 8) {
-        uint64_t v = 0;
-        if (readMem(cp + o, &v, 8) && isCodePtr(v)) n++;
-    }
-    return n >= 2;
-}
-
-static NSString *il2str(void *p) {
-    if (!p) return @"?";
-    int32_t len = 0;
-    if (!readMem((uint64_t)p + 0x10, &len, 4)) return @"?";
-    if (len < 0 || len > 64) return @"?";
-    uint16_t buf[65];
-    if (!readMem((uint64_t)p + 0x14, buf, (size_t)len * 2)) return @"?";
-    buf[len] = 0;
-    return [NSString stringWithCharacters:buf length:(NSUInteger)len];
 }
 
 #pragma mark - CMWC
@@ -226,7 +194,7 @@ static void simulate(uint64_t seed, long long state, int *a, int *b) {
 
 static void queueLine(const char *s, int len) {
     if (len > 500) len = 500;
-    int next = (gQT + 1) & 31;
+    int next = (gQT + 1) & 15;
     if (next == gQH) return;
     memcpy(gQ[gQT], s, len);
     gQ[gQT][len] = 0;
@@ -257,15 +225,13 @@ static void captureSeed(void *self) {
 
     long long t = nowMs();
     int first = (t - gLastCapMs) > 2000;
-    long long gap = gLastNewMs ? (t - gLastNewMs) : -1;
     gLastCapMs = t;
-    gLastNewMs = t;
     gCapCount++;
 
     char tmp[512];
-    int n = snprintf(tmp, sizeof(tmp), "NEWPR #%d seed=%llu k=%llu ca=%d gap=%lld st=%lld first=%d",
+    int n = snprintf(tmp, sizeof(tmp), "NEWPR #%d seed=%llu k=%llu st=%lld first=%d",
                      gCapCount, (unsigned long long)seed,
-                     (unsigned long long)(seed ^ gRSSeed), gCaCount, gap, gRSState, first);
+                     (unsigned long long)(seed ^ gRSSeed), gRSState, first);
     queueLine(tmp, n);
 
     int d1 = 0, d2 = 0;
@@ -273,9 +239,7 @@ static void captureSeed(void *self) {
     n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld", d1, d2, gRSState);
     queueLine(tmp, n);
 
-    if (first) dispatch_async(dispatch_get_global_queue(0, 0), ^{ findDecorAsync(a); });
-
-    gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed; gLastFirst = first;
+    gLastA = d1; gLastB = d2; gLastK = seed ^ gRSSeed;
     if (first) { gNextA = d1; gNextB = d2; }
     refreshUI();
 }
@@ -294,58 +258,10 @@ static uint32_t hook198(void *self, int a, int b) {
     return orig(self, a, b);
 }
 
-static void *hookFac4(void *self, void *ctx) {
-    @try {
-        NSString *s = il2str(ctx);
-        char tmp[256];
-        int n = snprintf(tmp, sizeof(tmp), "FAC4 %s", s.UTF8String);
-        queueLine(tmp, n);
-    } @catch (NSException *e) {}
-    void *(*orig)(void *, void *) = (void *(*)(void *, void *))gOrigFac4;
-    if (!orig) return 0;
-    return orig(self, ctx);
-}
-
-static void *hookFac5(void *self, void *ctx, int offset) {
-    @try {
-        NSString *s = il2str(ctx);
-        char tmp[256];
-        int n = snprintf(tmp, sizeof(tmp), "FAC5 %s offset=%d", s.UTF8String, offset);
-        queueLine(tmp, n);
-    } @catch (NSException *e) {}
-    void *(*orig)(void *, void *, int) = (void *(*)(void *, void *, int))gOrigFac5;
-    if (!orig) return 0;
-    return orig(self, ctx, offset);
-}
-
-static void *hookFac6(void *self, void *ctx) {
-    @try {
-        NSString *s = il2str(ctx);
-        char tmp[256];
-        int n = snprintf(tmp, sizeof(tmp), "FAC6 %s", s.UTF8String);
-        queueLine(tmp, n);
-    } @catch (NSException *e) {}
-    void *(*orig)(void *, void *) = (void *(*)(void *, void *))gOrigFac6;
-    if (!orig) return 0;
-    return orig(self, ctx);
-}
-
-static void *hookFac7(void *self, void *ctx, int offset) {
-    @try {
-        NSString *s = il2str(ctx);
-        char tmp[256];
-        int n = snprintf(tmp, sizeof(tmp), "FAC7 %s offset=%d", s.UTF8String, offset);
-        queueLine(tmp, n);
-    } @catch (NSException *e) {}
-    void *(*orig)(void *, void *, int) = (void *(*)(void *, void *, int))gOrigFac7;
-    if (!orig) return 0;
-    return orig(self, ctx, offset);
-}
-
 static void flushBufs(void) {
     while (gQH != gQT) {
         int h = gQH;
-        gQH = (gQH + 1) & 31;
+        gQH = (gQH + 1) & 15;
         logLine([NSString stringWithUTF8String:gQ[h]]);
     }
 }
@@ -353,8 +269,8 @@ static void flushBufs(void) {
 #pragma mark - scan
 
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
-static uint64_t gPRStr[16]; static int gPRStrCnt;
-static uint64_t gCls[32]; static int gClsCnt;
+static uint64_t gPRStr[8]; static int gPRStrCnt;
+static uint64_t gCls[16]; static int gClsCnt;
 static uint64_t gPRClass = 0;
 static uint64_t gU16[16]; static int gU16Cnt;
 static long long gBestSt = -1;
@@ -387,66 +303,19 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
     }
 }
 
-static uint64_t gFindTarget = 0;
-static int gFindDone = 0;
-
-static void cbFind(uint8_t *base, size_t len, uint64_t ra) {
-    if (gFindDone) return;
-    uint64_t *p = (uint64_t *)base;
-    size_t n = len / 8;
-    for (size_t i = 0; i < n; i++) {
-        if (p[i] != gFindTarget) continue;
-        uint64_t fieldAddr = ra + (uint64_t)i * 8;
-        if (fieldAddr < 0x20) continue;
-        uint64_t objBase = fieldAddr - 0x20;
-        uint64_t klass = 0;
-        if (!readMem(objBase, &klass, 8)) continue;
-        uint64_t sp = 0;
-        if (!readMem(objBase + 0x18, &sp, 8) || sp < 0x10000ULL) continue;
-        long long s = 0, it = 0;
-        unsigned long long sd = 0;
-        if (!readMem(sp + 0x18, &s, 8)) continue;
-        if (!readMem(sp + 0x20, &sd, 8)) continue;
-        if (!readMem(sp + 0x28, &it, 8)) continue;
-        if (sd != gRSSeed) continue;
-        char nm[64]; nm[0] = 0;
-        uint64_t np = 0;
-        readMem(klass + 0x10, &np, 8);
-        if (!readCStrAt(np, nm, sizeof(nm))) nm[0] = 0;
-        char tmp[320];
-        int nn = snprintf(tmp, sizeof(tmp),
-                          "DECOR2 st=%lld seed=%llu iter=%lld xor=%llu cls=%llx %s obj=%llx st=%llx",
-                          s, sd, it, (unsigned long long)(sd ^ it), klass, nm, objBase, sp);
-        queueLine(tmp, nn);
-        gDecClass = klass;
-        gFindDone = 1;
-        return;
-    }
-}
-
-static void findDecorAsync(uint64_t selfAddr) {
-    gFindTarget = selfAddr;
-    gFindDone = 0;
-    walkRegions(cbFind, NO);
-    if (!gFindDone) queueLine("DECOR2 none", 11);
-}
-
 static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
-    static const char *names[3] = { "PseudoRandom", "CappedRandomStateDecorator", "StatefulRandomFactory" };
-    for (int ni = 0; ni < 3; ni++) {
-        const char *nd = names[ni];
-        size_t nl = strlen(nd);
-        for (size_t i = 0; i + nl < len; i++) {
-            if (base[i] != nd[0]) continue;
-            if (memcmp(base + i, nd, nl) != 0) continue;
-            if (base[i + nl] != 0) continue;
-            if (gPRStrCnt >= 16) continue;
-            uint64_t a = ra + i;
-            int dup = 0;
-            for (int j = 0; j < gPRStrCnt; j++) if (gPRStr[j] == a) dup = 1;
-            if (dup) continue;
-            gPRStr[gPRStrCnt++] = a;
-        }
+    const char *nd = "PseudoRandom";
+    size_t nl = 12;
+    for (size_t i = 0; i + nl < len; i++) {
+        if (base[i] != 'P') continue;
+        if (memcmp(base + i, nd, nl) != 0) continue;
+        if (base[i + nl] != 0) continue;
+        if (gPRStrCnt >= 8) continue;
+        uint64_t a = ra + i;
+        int dup = 0;
+        for (int j = 0; j < gPRStrCnt; j++) if (gPRStr[j] == a) dup = 1;
+        if (dup) continue;
+        gPRStr[gPRStrCnt++] = a;
     }
 }
 
@@ -457,7 +326,7 @@ static void cbCls(uint8_t *base, size_t len, uint64_t ra) {
         if (v < 0x10000ULL) continue;
         for (int j = 0; j < gPRStrCnt; j++) {
             if (v != gPRStr[j]) continue;
-            if (gClsCnt >= 32) continue;
+            if (gClsCnt >= 16) continue;
             uint64_t cp = ra + off - 0x10;
             int dup = 0;
             for (int k = 0; k < gClsCnt; k++) if (gCls[k] == cp) dup = 1;
@@ -501,15 +370,6 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
             if (!readMem(obj + 0x20, &sd, 8)) continue;
             if (!readMem(obj + 0x28, &it, 8)) continue;
             if (st < 0 || st > 100000000LL) continue;
-            int dup = 0;
-            for (int k = 0; k < gRSN; k++) if (gRSList[k].addr == obj) dup = 1;
-            if (!dup && gRSN < 64) {
-                gRSList[gRSN].addr = obj;
-                gRSList[gRSN].st = st;
-                gRSList[gRSN].sd = sd;
-                gRSList[gRSN].it = it;
-                gRSN++;
-            }
             if (sd == gRSSeed && st > gBestSt) {
                 gBestSt = st; gBestRS = obj; gRSState = st; gRSIter = it;
             }
@@ -518,7 +378,6 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
 }
 
 static void checkClass(uint64_t cp) {
-    if (!looksLikeClass(cp)) return;
     char nm[64]; nm[0] = 0;
     char ns[128]; ns[0] = 0;
     uint64_t np = 0, nsp = 0;
@@ -526,45 +385,18 @@ static void checkClass(uint64_t cp) {
     readMem(cp + 0x18, &nsp, 8);
     BOOL okN = readCStrAt(np, nm, sizeof(nm));
     BOOL okS = readCStrAt(nsp, ns, sizeof(ns));
-    if (!okN) return;
-    if (strcmp(nm, "PseudoRandom") == 0 && strncmp(ns, "PierPlay", 8) == 0 && !gPRClass) {
+    if (okN && okS && strcmp(nm, "PseudoRandom") == 0 && strncmp(ns, "PierPlay", 8) == 0 && !gPRClass) {
         gPRClass = cp;
         logLine([NSString stringWithFormat:@"PRCLASS %llx", cp]);
-    }
-    if (strcmp(nm, "CappedRandomStateDecorator") == 0) {
-        logLine([NSString stringWithFormat:@"DECCLASS %llx", cp]);
-    }
-    if (strcmp(nm, "StatefulRandomFactory") == 0) {
-        logLine([NSString stringWithFormat:@"FACCLASS %llx", cp]);
     }
 }
 
 static void refreshRS(void) {
-    gU16Cnt = 0; gBestRS = 0; gBestSt = -1; gRSN = 0;
+    gU16Cnt = 0; gBestRS = 0; gBestSt = -1;
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
-    logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld n=%d", gRSState, gRSIter, gRSN]);
-    for (int i = 0; i < gRSN && i < 20; i++) {
-        if (gRSList[i].sd != gRSSeed) continue;
-        logLine([NSString stringWithFormat:@"RSL %llx st=%lld it=%lld",
-                 gRSList[i].addr, gRSList[i].st, gRSList[i].it]);
-    }
+    logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld", gRSState, gRSIter]);
     refreshUI();
-}
-
-static void patchSlot(uint64_t cp, uint64_t off, uint64_t want, uint64_t *orig, void *hook, const char *tag) {
-    uint64_t v = 0;
-    readMem(cp + off, &v, 8);
-    if (v != want) {
-        logLine([NSString stringWithFormat:@"%s off=%llx want=%llx got=%llx SKIP", tag, off, want, v]);
-        return;
-    }
-    *orig = v;
-    uint64_t ours = (uint64_t)(uintptr_t)hook;
-    BOOL ok = writeMem(cp + off, &ours, 8);
-    uint64_t back = 0;
-    readMem(cp + off, &back, 8);
-    logLine([NSString stringWithFormat:@"%s off=%llx write=%d back=%llx", tag, off, ok, back]);
 }
 
 static void installHooks(void) {
@@ -574,7 +406,6 @@ static void installHooks(void) {
     gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0;
     walkRegions(cbStr, NO);
     walkRegions(cbCls, NO);
-    logLine([NSString stringWithFormat:@"STRN=%d CLSN=%d base=%llx", gPRStrCnt, gClsCnt, gUFBase]);
     for (int j = 0; j < gClsCnt; j++) checkClass(gCls[j]);
     if (!gPRClass) { logLine(@"PRCLASS none"); gHooked = 1; return; }
 
@@ -592,21 +423,6 @@ static void installHooks(void) {
         writeMem(gPRClass + 0x198, &ours, 8);
     }
     logLine([NSString stringWithFormat:@"HOOKED 188=%d 198=%d", gOrig188 ? 1 : 0, gOrig198 ? 1 : 0]);
-
-    for (int j = 0; j < gClsCnt; j++) {
-        uint64_t cp = gCls[j];
-        if (!looksLikeClass(cp)) continue;
-        char nm[64]; nm[0] = 0;
-        uint64_t np = 0;
-        readMem(cp + 0x10, &np, 8);
-        if (!readCStrAt(np, nm, sizeof(nm))) continue;
-        if (strcmp(nm, "StatefulRandomFactory") != 0) continue;
-        gFacClass = cp;
-        patchSlot(cp, 0x178, gUFBase + 0x267bb24ULL, &gOrigFac4, (void *)&hookFac4, "FAC4");
-        patchSlot(cp, 0x188, gUFBase + 0x267bc24ULL, &gOrigFac5, (void *)&hookFac5, "FAC5");
-        patchSlot(cp, 0x198, gUFBase + 0x267bd58ULL, &gOrigFac6, (void *)&hookFac6, "FAC6");
-        patchSlot(cp, 0x1a8, gUFBase + 0x267be8cULL, &gOrigFac7, (void *)&hookFac7, "FAC7");
-    }
     gHooked = 1;
 }
 
@@ -929,7 +745,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE90 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE91 FINAL ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
