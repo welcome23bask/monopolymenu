@@ -23,14 +23,17 @@ jobs:
           dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out 2>&1 | tail -3 || true
           ls -la dumper/dump.cs
 
-      - name: ctors
+      - name: func
         run: |
           pip install capstone --quiet
           python3 - <<'PY'
-          import os, struct
+          import os, struct, re, glob
           import capstone
 
           BIN = os.environ.get("BIN")
+          D = glob.glob("**/dump.cs", recursive=True)[0]
+          txt = open(D, encoding="utf-8", errors="ignore").read()
+
           d = open(BIN, "rb").read()
           magic = struct.unpack_from("<I", d, 0)[0]
           base = 0
@@ -61,30 +64,24 @@ jobs:
               return None
           md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
 
-          def callers(tgt):
-              out = []
-              for nm, vm, vs, fo, fs in segs:
-                  if nm != "__TEXT": continue
-                  blob = d[fo:fo+fs]
-                  for i in range(0, len(blob)-4, 4):
-                      w = struct.unpack_from("<I", blob, i)[0]
-                      if (w & 0xFC000000) != 0x94000000: continue
-                      imm = w & 0x03FFFFFF
-                      if imm & 0x02000000: imm -= 0x04000000
-                      if vm + i + imm*4 == tgt:
-                          out.append(vm + i)
-              return out
+          # find the method whose RVA is the largest <= 0x511f280
+          best = None
+          for m in re.finditer(r"// RVA: (0x[0-9A-Fa-f]+)[^\n]*\n\s*([^\n{]+)", txt):
+              r = int(m.group(1), 16)
+              if r <= 0x511f280 and (best is None or r > best[0]):
+                  best = (r, m.group(2).strip())
+          print("enclosing method:", hex(best[0]), best[1][:120])
 
-          for label, tgt in (("CappedDecorator .ctor(3-arg, offset)", 0x267a634),
-                             ("CappedDecorator .ctor(2-arg)", 0x267a544),
-                             ("RandomStateDecorator .ctor(state, offset)", 0x267b414)):
-              hits = callers(tgt)
-              print("\n### %s (%#x) callers: %d" % (label, tgt, len(hits)))
-              for h in hits[:8]:
-                  o = off(h - 0x70)
-                  print("--- around", hex(h), "---")
-                  if o is None: continue
-                  for ins in md.disasm(d[o:o+0xF0], h - 0x70):
-                      print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
+          idx = txt.find(best[1][:40])
+          seg = txt[max(0, idx-4000):idx]
+          cl = re.findall(r"public (?:sealed )?class (\w+)", seg)
+          ns = re.findall(r"// Namespace: ([^\n]+)", seg)
+          print("class:", cl[-2:] if cl else None, "ns:", ns[-1] if ns else None)
+
+          a = best[0]
+          o = off(a)
+          print("\n=== %s @ %#x ===" % (best[1][:60], a))
+          for ins in md.disasm(d[o:o+0x220], a):
+              print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
           print("DONE")
           PY
