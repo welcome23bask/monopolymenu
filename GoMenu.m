@@ -267,8 +267,8 @@ static uint32_t hook198(void *self, int a, int b) {
     return orig(self, a, b);
 }
 
-/* STATE79: decorator Next() hook — logs the RandomState it holds */
 static uint64_t gDecNext = 0;
+
 static uint32_t hookDecNext(void *self) {
     @try {
         uint64_t sp = 0;
@@ -303,8 +303,8 @@ static void flushBufs(void) {
 #pragma mark - scan
 
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
-static uint64_t gPRStr[8]; static int gPRStrCnt;
-static uint64_t gCls[16]; static int gClsCnt;
+static uint64_t gPRStr[16]; static int gPRStrCnt;
+static uint64_t gCls[32]; static int gClsCnt;
 static uint64_t gPRClass = 0;
 static uint64_t gDecClass = 0;
 static uint64_t gU16[16]; static int gU16Cnt;
@@ -339,18 +339,21 @@ static void walkRegions(RegCB cb, BOOL writableOnly) {
 }
 
 static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
-    const char *nd = "PseudoRandom";
-    size_t nl = 12;
-    for (size_t i = 0; i + nl < len; i++) {
-        if (base[i] != 'P') continue;
-        if (memcmp(base + i, nd, nl) != 0) continue;
-        if (base[i + nl] != 0) continue;
-        if (gPRStrCnt >= 8) continue;
-        uint64_t a = ra + i;
-        int dup = 0;
-        for (int j = 0; j < gPRStrCnt; j++) if (gPRStr[j] == a) dup = 1;
-        if (dup) continue;
-        gPRStr[gPRStrCnt++] = a;
+    static const char *names[2] = { "PseudoRandom", "CappedRandomStateDecorator" };
+    for (int ni = 0; ni < 2; ni++) {
+        const char *nd = names[ni];
+        size_t nl = strlen(nd);
+        for (size_t i = 0; i + nl < len; i++) {
+            if (base[i] != nd[0]) continue;
+            if (memcmp(base + i, nd, nl) != 0) continue;
+            if (base[i + nl] != 0) continue;
+            if (gPRStrCnt >= 16) continue;
+            uint64_t a = ra + i;
+            int dup = 0;
+            for (int j = 0; j < gPRStrCnt; j++) if (gPRStr[j] == a) dup = 1;
+            if (dup) continue;
+            gPRStr[gPRStrCnt++] = a;
+        }
     }
 }
 
@@ -361,7 +364,7 @@ static void cbCls(uint8_t *base, size_t len, uint64_t ra) {
         if (v < 0x10000ULL) continue;
         for (int j = 0; j < gPRStrCnt; j++) {
             if (v != gPRStr[j]) continue;
-            if (gClsCnt >= 16) continue;
+            if (gClsCnt >= 32) continue;
             uint64_t cp = ra + off - 0x10;
             int dup = 0;
             for (int k = 0; k < gClsCnt; k++) if (gCls[k] == cp) dup = 1;
@@ -455,6 +458,7 @@ static void installHooks(void) {
     gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0; gDecClass = 0;
     walkRegions(cbStr, NO);
     walkRegions(cbCls, NO);
+    logLine([NSString stringWithFormat:@"STRN=%d CLSN=%d", gPRStrCnt, gClsCnt]);
     for (int j = 0; j < gClsCnt; j++) checkClass(gCls[j]);
     if (!gPRClass) { logLine(@"PRCLASS none"); gHooked = 1; return; }
 
@@ -475,7 +479,8 @@ static void installHooks(void) {
 
     if (gDecClass) {
         uint64_t want = gUFBase + 0x267a830ULL;
-        for (uint64_t off = 0x100; off < 0x300; off += 8) {
+        logLine([NSString stringWithFormat:@"DECHOOK want=%llx base=%llx", want, gUFBase]);
+        for (uint64_t off = 0x100; off < 0x400; off += 8) {
             uint64_t v = 0;
             readMem(gDecClass + off, &v, 8);
             if (v == want) {
@@ -487,6 +492,8 @@ static void installHooks(void) {
             }
         }
         if (!gDecNext) logLine(@"DECHOOK not found");
+    } else {
+        logLine(@"DECCLASS none");
     }
     gHooked = 1;
 }
@@ -810,7 +817,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE79 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE80 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
