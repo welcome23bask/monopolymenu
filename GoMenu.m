@@ -77,7 +77,7 @@ static void updateStat(NSString *t, UIColor *c) {
 }
 
 static void refreshUI(void) {
-    updateLabel(@"STATE56");
+    updateLabel(@"STATE57");
     updateStat([NSString stringWithFormat:@"%@", gInfo ?: @"-"], UIColor.whiteColor);
 }
 
@@ -99,6 +99,17 @@ static BOOL writeMem(uint64_t addr, void *buf, size_t len) {
     vm_protect(mach_task_self(), page, sz, NO, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     kern_return_t kr = vm_write(mach_task_self(), (vm_address_t)addr, (vm_address_t)buf, (mach_msg_type_number_t)len);
     return kr == KERN_SUCCESS;
+}
+
+static BOOL readCStrAt(uint64_t addr, char *out, size_t n) {
+    if (addr < 0x10000ULL) return NO;
+    if (!readMem(addr, out, n - 1)) return NO;
+    out[n - 1] = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (out[i] == 0) return i > 0;
+        if ((unsigned char)out[i] < 0x20 || (unsigned char)out[i] > 0x7e) return NO;
+    }
+    return NO;
 }
 
 static BOOL isCodePtr(uint64_t v) {
@@ -166,6 +177,7 @@ typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
 static unsigned long long gPassBytes;
 static uint64_t gPRStr[8]; static int gPRStrCnt;
 static uint64_t gCls[16]; static int gClsCnt;
+static uint64_t gPRClass = 0;
 
 static void walkRegions(RegCB cb, BOOL writableOnly) {
     vm_address_t addr = 0;
@@ -215,9 +227,9 @@ static void cbSlot(uint8_t *base, size_t len, uint64_t ra) {
         if (!isCodePtr(v)) continue;
         int hit = 0;
         for (int j = 0; j < gCode1Cnt && !hit; j++)
-            if (v >= gCode1[j] - 0x80 && v <= gCode1[j] + 0x10) hit = 1;
+            if (gCode1[j] >= gUFBase && v >= gCode1[j] - 0x80 && v <= gCode1[j] + 0x10) hit = 1;
         for (int j = 0; j < gCode2Cnt && !hit; j++)
-            if (v >= gCode2[j] - 0x80 && v <= gCode2[j] + 0x10) hit = 1;
+            if (gCode2[j] >= gUFBase && v >= gCode2[j] - 0x80 && v <= gCode2[j] + 0x10) hit = 1;
         if (!hit) continue;
         if (gSlotCnt >= 8) return;
         gSlot[gSlotCnt++] = ra + off;
@@ -258,6 +270,18 @@ static void cbCls(uint8_t *base, size_t len, uint64_t ra) {
     }
 }
 
+static void checkClass(uint64_t cp) {
+    char nm[64]; nm[0] = 0;
+    char ns[128]; ns[0] = 0;
+    uint64_t np = 0, nsp = 0;
+    readMem(cp + 0x10, &np, 8);
+    readMem(cp + 0x18, &nsp, 8);
+    BOOL okN = readCStrAt(np, nm, sizeof(nm));
+    BOOL okS = readCStrAt(nsp, ns, sizeof(ns));
+    logLine([NSString stringWithFormat:@"CLS %llx name=%s ns=%s ok=%d,%d", cp, nm, ns, okN, okS]);
+    if (okN && strcmp(nm, "PseudoRandom") == 0 && !gPRClass) gPRClass = cp;
+}
+
 static void dumpClass(uint64_t cp) {
     uint8_t w[0x40];
     if (!readMem(cp, w, sizeof(w))) return;
@@ -272,9 +296,23 @@ static void dumpClass(uint64_t cp) {
     }
 }
 
+static int gPatchN = 0;
+
+static void patchSlot(uint64_t loc, const char *tag) {
+    if (gPatchN >= 8) return;
+    uint64_t cur = 0;
+    if (!readMem(loc, &cur, 8)) return;
+    if (!isCodePtr(cur)) { logLine([NSString stringWithFormat:@"SKIP %s loc=%llx val=%llx", tag, loc, cur]); return; }
+    int n = gPatchN++;
+    gOrig[n] = cur;
+    uint64_t ours = (uint64_t)(uintptr_t)gHookFns[n];
+    BOOL ok = writeMem(loc, &ours, 8);
+    logLine([NSString stringWithFormat:@"PATCH #%d %s loc=%llx orig=%llx ok=%d", n, tag, loc, cur, ok]);
+}
+
 static void installHooks(void) {
     if (gHooked) return;
-    gCode1Cnt = 0; gCode2Cnt = 0; gSlotCnt = 0;
+    gCode1Cnt = 0; gCode2Cnt = 0; gSlotCnt = 0; gPRClass = 0; gPatchN = 0;
     walkRegions(cbCode, NO);
     logLine([NSString stringWithFormat:@"CODESCAN c1=%d c2=%d", gCode1Cnt, gCode2Cnt]);
 
@@ -282,19 +320,19 @@ static void installHooks(void) {
     walkRegions(cbStr, NO);
     walkRegions(cbCls, NO);
     logLine([NSString stringWithFormat:@"CLSSCAN strs=%d cls=%d", gPRStrCnt, gClsCnt]);
-    for (int j = 0; j < gClsCnt; j++) dumpClass(gCls[j]);
+    for (int j = 0; j < gClsCnt; j++) {
+        checkClass(gCls[j]);
+        if (j < 3) dumpClass(gCls[j]);
+    }
+    if (gPRClass) {
+        logLine([NSString stringWithFormat:@"PRCLASS %llx", gPRClass]);
+        patchSlot(gPRClass + 0x188, "VT188");
+        patchSlot(gPRClass + 0x198, "VT198");
+    }
 
     walkRegions(cbSlot, NO);
     logLine([NSString stringWithFormat:@"SLOTSCAN slots=%d", gSlotCnt]);
-    for (int j = 0; j < gSlotCnt && j < 8; j++) {
-        uint64_t cur = 0;
-        if (!readMem(gSlot[j], &cur, 8)) continue;
-        if (!isCodePtr(cur)) { logLine([NSString stringWithFormat:@"SKIP #%d val=%llx", j, cur]); continue; }
-        gOrig[j] = cur;
-        uint64_t ours = (uint64_t)(uintptr_t)gHookFns[j];
-        BOOL ok = writeMem(gSlot[j], &ours, 8);
-        logLine([NSString stringWithFormat:@"PATCH #%d loc=%llx orig=%llx ok=%d", j, gSlot[j], cur, ok]);
-    }
+    for (int j = 0; j < gSlotCnt && gPatchN < 8; j++) patchSlot(gSlot[j], "SLOT");
     gHooked = 1;
 }
 
@@ -707,7 +745,7 @@ static void buildOverlay(void) {
         gWin.hidden = NO;
 
         gLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 240, 44)];
-        gLabel.text = @"STATE56";
+        gLabel.text = @"STATE57";
         gLabel.textColor = UIColor.greenColor;
         gLabel.font = [UIFont boldSystemFontOfSize:18];
         gLabel.textAlignment = NSTextAlignmentCenter;
@@ -749,7 +787,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE56 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE57 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
