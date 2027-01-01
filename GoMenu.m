@@ -34,9 +34,8 @@ static unsigned long long gRSSeed = 18446744072600298928ULL;
 static long long gRSIter = 1;
 static int gNextA = 0, gNextB = 0;
 
-static uint64_t gSeenSelf[8]; static int gSeenN = 0;
-static uint64_t gSeedRing[8]; static int gSeedRingN = 0;
-static volatile int gNeedRescan = 0;
+static uint64_t gSeenSelf[16]; static int gSeenN = 0;
+static uint64_t gSeedRing[16]; static int gSeedRingN = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -183,13 +182,21 @@ static void putBuf(int slot, const char *s, int len) {
     gBufLen[slot] = len;
 }
 
+static void addSeed(uint64_t seed) {
+    if (gSeedRingN < 16) gSeedRing[gSeedRingN++] = seed;
+    else {
+        for (int k = 1; k < 16; k++) gSeedRing[k - 1] = gSeedRing[k];
+        gSeedRing[15] = seed;
+    }
+}
+
 static void captureSeed(void *self) {
     uint64_t a = (uint64_t)self;
     for (int i = 0; i < gSeenN; i++) if (gSeenSelf[i] == a) return;
-    if (gSeenN < 8) gSeenSelf[gSeenN++] = a;
+    if (gSeenN < 16) gSeenSelf[gSeenN++] = a;
     else {
-        for (int i = 1; i < 8; i++) gSeenSelf[i - 1] = gSeenSelf[i];
-        gSeenSelf[7] = a;
+        for (int i = 1; i < 16; i++) gSeenSelf[i - 1] = gSeenSelf[i];
+        gSeenSelf[15] = a;
     }
 
     uint64_t qptr = 0;
@@ -202,12 +209,7 @@ static void captureSeed(void *self) {
     uint32_t Q[16];
     if (!readMem(qptr + 0x20, Q, sizeof(Q))) return;
     uint64_t seed = seedFromQ(Q);
-
-    if (gSeedRingN < 8) gSeedRing[gSeedRingN++] = seed;
-    else {
-        for (int k = 1; k < 8; k++) gSeedRing[k - 1] = gSeedRing[k];
-        gSeedRing[7] = seed;
-    }
+    addSeed(seed);
 
     char tmp[512];
     int n = snprintf(tmp, sizeof(tmp),
@@ -364,6 +366,30 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
     }
 }
 
+static void cbInst(uint8_t *base, size_t len, uint64_t ra) {
+    if (!gPRClass) return;
+    for (size_t off = 0; off + 0x40 <= len; off += 8) {
+        uint64_t v;
+        memcpy(&v, base + off, 8);
+        if (v != gPRClass) continue;
+        uint64_t oa = ra + off;
+        uint64_t qptr = 0;
+        uint32_t c = 0, i = 0, cnt = 0;
+        if (!readMem(oa + 0x20, &qptr, 8)) continue;
+        if (!readMem(oa + 0x28, &c, 4)) continue;
+        if (!readMem(oa + 0x2c, &i, 4)) continue;
+        if (!readMem(oa + 0x30, &cnt, 4)) continue;
+        if (cnt != 0 || i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
+        if (qptr < 0x100000000ULL) continue;
+        uint32_t Q[16];
+        if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
+        uint64_t seed = seedFromQ(Q);
+        addSeed(seed);
+        logLine([NSString stringWithFormat:@"INSTPR addr=%llx seed=%llu st=%lld",
+                 oa, (unsigned long long)seed, gRSState]);
+    }
+}
+
 static void checkClass(uint64_t cp) {
     char nm[64]; nm[0] = 0;
     char ns[128]; ns[0] = 0;
@@ -394,6 +420,8 @@ static void installHooks(void) {
     walkRegions(cbCls, NO);
     for (int j = 0; j < gClsCnt; j++) checkClass(gCls[j]);
     if (!gPRClass) { logLine(@"PRCLASS none"); gHooked = 1; return; }
+
+    walkRegions(cbInst, YES);
 
     uint64_t v188 = 0, v198 = 0;
     readMem(gPRClass + 0x188, &v188, 8);
@@ -808,7 +836,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE62 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE63 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
