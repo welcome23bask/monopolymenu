@@ -49,7 +49,8 @@ static RSRec gRSList[64];
 static int gRSN = 0;
 
 static uint64_t gDecClass = 0;
-static uint64_t gDecNext = 0;
+static uint64_t gFacClass = 0;
+static uint64_t gOrigFacCtx = 0, gOrigFacOff = 0;
 static void findDecorAsync(uint64_t selfAddr);
 
 static long long nowMs(void) {
@@ -140,6 +141,17 @@ static BOOL isCodePtr(uint64_t v) {
     if (v < gUFBase) return NO;
     if (v > gUFBase + 0x8000000ULL) return NO;
     return YES;
+}
+
+static NSString *il2str(void *p) {
+    if (!p) return @"?";
+    int32_t len = 0;
+    if (!readMem((uint64_t)p + 0x10, &len, 4)) return @"?";
+    if (len < 0 || len > 64) return @"?";
+    uint16_t buf[65];
+    if (!readMem((uint64_t)p + 0x14, buf, (size_t)len * 2)) return @"?";
+    buf[len] = 0;
+    return [NSString stringWithCharacters:buf length:(NSUInteger)len];
 }
 
 #pragma mark - CMWC
@@ -273,27 +285,28 @@ static uint32_t hook198(void *self, int a, int b) {
     return orig(self, a, b);
 }
 
-static uint32_t hookDecNext(void *self) {
+static void *hookFacCtx(void *self, void *ctx) {
     @try {
-        uint64_t sp = 0;
-        if (readMem((uint64_t)self + 0x18, &sp, 8) && sp > 0x10000ULL) {
-            long long s = 0, it = 0;
-            unsigned long long sd = 0;
-            if (readMem(sp + 0x18, &s, 8) && readMem(sp + 0x20, &sd, 8) && readMem(sp + 0x28, &it, 8)) {
-                static long long lastIt = -1;
-                if (it != lastIt) {
-                    lastIt = it;
-                    char tmp[256];
-                    int n = snprintf(tmp, sizeof(tmp), "DECOR st=%lld seed=%llu iter=%lld xor=%llu",
-                                     s, sd, it, (unsigned long long)(sd ^ it));
-                    queueLine(tmp, n);
-                }
-            }
-        }
+        NSString *s = il2str(ctx);
+        char tmp[256];
+        int n = snprintf(tmp, sizeof(tmp), "FACCTX %s", s.UTF8String);
+        queueLine(tmp, n);
     } @catch (NSException *e) {}
-    uint32_t (*orig)(void *) = (uint32_t (*)(void *))gDecNext;
+    void *(*orig)(void *, void *) = (void *(*)(void *, void *))gOrigFacCtx;
     if (!orig) return 0;
-    return orig(self);
+    return orig(self, ctx);
+}
+
+static void *hookFacCtxOff(void *self, void *ctx, int offset) {
+    @try {
+        NSString *s = il2str(ctx);
+        char tmp[256];
+        int n = snprintf(tmp, sizeof(tmp), "FACOFF %s offset=%d", s.UTF8String, offset);
+        queueLine(tmp, n);
+    } @catch (NSException *e) {}
+    void *(*orig)(void *, void *, int) = (void *(*)(void *, void *, int))gOrigFacOff;
+    if (!orig) return 0;
+    return orig(self, ctx, offset);
 }
 
 static void flushBufs(void) {
@@ -386,8 +399,8 @@ static void findDecorAsync(uint64_t selfAddr) {
 }
 
 static void cbStr(uint8_t *base, size_t len, uint64_t ra) {
-    static const char *names[2] = { "PseudoRandom", "CappedRandomStateDecorator" };
-    for (int ni = 0; ni < 2; ni++) {
+    static const char *names[3] = { "PseudoRandom", "CappedRandomStateDecorator", "StatefulRandomFactory" };
+    for (int ni = 0; ni < 3; ni++) {
         const char *nd = names[ni];
         size_t nl = strlen(nd);
         for (size_t i = 0; i + nl < len; i++) {
@@ -487,6 +500,9 @@ static void checkClass(uint64_t cp) {
     if (strcmp(nm, "CappedRandomStateDecorator") == 0) {
         logLine([NSString stringWithFormat:@"DECCLASS %llx", cp]);
     }
+    if (strcmp(nm, "StatefulRandomFactory") == 0) {
+        logLine([NSString stringWithFormat:@"FACCLASS %llx", cp]);
+    }
 }
 
 static void refreshRS(void) {
@@ -531,8 +547,9 @@ static void installHooks(void) {
     uint64_t realBase = 0;
     if (isCodePtr(v188)) realBase = v188 - 0x2679110ULL;
     if (!realBase) realBase = gUFBase;
-    uint64_t want = realBase + 0x267a830ULL;
-    logLine([NSString stringWithFormat:@"VTCHECK v188=%llx base=%llx want=%llx", v188, realBase, want]);
+    uint64_t wantCtx = realBase + 0x267bd58ULL;
+    uint64_t wantOff = realBase + 0x267be8cULL;
+    logLine([NSString stringWithFormat:@"VTCHECK base=%llx ctx=%llx off=%llx", realBase, wantCtx, wantOff]);
 
     for (int j = 0; j < gClsCnt; j++) {
         uint64_t cp = gCls[j];
@@ -540,22 +557,25 @@ static void installHooks(void) {
         uint64_t np = 0;
         readMem(cp + 0x10, &np, 8);
         if (!readCStrAt(np, nm, sizeof(nm))) continue;
-        if (strcmp(nm, "CappedRandomStateDecorator") != 0) continue;
+        if (strcmp(nm, "StatefulRandomFactory") != 0) continue;
+        gFacClass = cp;
         for (uint64_t off = 0x100; off < 0x400; off += 8) {
             uint64_t v = 0;
             readMem(cp + off, &v, 8);
-            if (v == want) {
-                gDecClass = cp;
-                gDecNext = v;
-                uint64_t ours = (uint64_t)(uintptr_t)&hookDecNext;
+            if (v == wantCtx && !gOrigFacCtx) {
+                gOrigFacCtx = v;
+                uint64_t ours = (uint64_t)(uintptr_t)&hookFacCtx;
                 writeMem(cp + off, &ours, 8);
-                logLine([NSString stringWithFormat:@"DECHOOK cls=%llx off=%llx", cp, off]);
-                break;
+                logLine([NSString stringWithFormat:@"FACHOOK ctx cls=%llx off=%llx", cp, off]);
+            } else if (v == wantOff && !gOrigFacOff) {
+                gOrigFacOff = v;
+                uint64_t ours = (uint64_t)(uintptr_t)&hookFacCtxOff;
+                writeMem(cp + off, &ours, 8);
+                logLine([NSString stringWithFormat:@"FACHOOK off cls=%llx off=%llx", cp, off]);
             }
         }
-        if (gDecNext) break;
     }
-    if (!gDecNext) logLine(@"DECHOOK not found");
+    if (!gOrigFacCtx && !gOrigFacOff) logLine(@"FACHOOK none");
     gHooked = 1;
 }
 
@@ -878,7 +898,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE85 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE86 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
