@@ -528,6 +528,15 @@ static void refreshRS(void) {
     refreshUI();
 }
 
+static void dumpVT(uint64_t cp, const char *tag, uint64_t base) {
+    for (uint64_t off = 0x80; off < 0x600; off += 8) {
+        uint64_t v = 0;
+        if (!readMem(cp + off, &v, 8)) continue;
+        if (!isCodePtr(v)) continue;
+        logLine([NSString stringWithFormat:@"%s off=%llx v=%llx rva=%llx", tag, off, v, v - base]);
+    }
+}
+
 static void installHooks(void) {
     if (gHooked) return;
     refreshRS();
@@ -557,9 +566,7 @@ static void installHooks(void) {
     uint64_t realBase = 0;
     if (isCodePtr(v188)) realBase = v188 - 0x2679110ULL;
     if (!realBase) realBase = gUFBase;
-    uint64_t wantCtx = realBase + 0x267bd58ULL;
-    uint64_t wantOff = realBase + 0x267be8cULL;
-    logLine([NSString stringWithFormat:@"VTCHECK base=%llx ctx=%llx off=%llx", realBase, wantCtx, wantOff]);
+    logLine([NSString stringWithFormat:@"VTCHECK base=%llx", realBase]);
 
     for (int j = 0; j < gClsCnt; j++) {
         uint64_t cp = gCls[j];
@@ -568,25 +575,14 @@ static void installHooks(void) {
         uint64_t np = 0;
         readMem(cp + 0x10, &np, 8);
         if (!readCStrAt(np, nm, sizeof(nm))) continue;
-        if (strcmp(nm, "StatefulRandomFactory") != 0) continue;
-        gFacClass = cp;
-        for (uint64_t off = 0x100; off < 0x400; off += 8) {
-            uint64_t v = 0;
-            readMem(cp + off, &v, 8);
-            if (v == wantCtx && !gOrigFacCtx) {
-                gOrigFacCtx = v;
-                uint64_t ours = (uint64_t)(uintptr_t)&hookFacCtx;
-                writeMem(cp + off, &ours, 8);
-                logLine([NSString stringWithFormat:@"FACHOOK ctx cls=%llx off=%llx", cp, off]);
-            } else if (v == wantOff && !gOrigFacOff) {
-                gOrigFacOff = v;
-                uint64_t ours = (uint64_t)(uintptr_t)&hookFacCtxOff;
-                writeMem(cp + off, &ours, 8);
-                logLine([NSString stringWithFormat:@"FACHOOK off cls=%llx off=%llx", cp, off]);
-            }
+        if (strcmp(nm, "StatefulRandomFactory") == 0) {
+            gFacClass = cp;
+            dumpVT(cp, "FVT", realBase);
+        }
+        if (strcmp(nm, "CappedRandomStateDecorator") == 0) {
+            dumpVT(cp, "DVT", realBase);
         }
     }
-    if (!gOrigFacCtx && !gOrigFacOff) logLine(@"FACHOOK none");
     gHooked = 1;
 }
 
@@ -909,7 +905,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE87 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE88 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
