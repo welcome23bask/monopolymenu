@@ -38,19 +38,17 @@ static long long gRSState = 0;
 static unsigned long long gRSSeed = 18446744072600298928ULL;
 static long long gRSIter = 1;
 static int gNextA = 0, gNextB = 0;
-static int gRSCopies = 0;
 
 static uint64_t gSeenSelf[16]; static int gSeenN = 0;
 static uint64_t gSeedRing[16]; static int gSeedRingN = 0;
 static long long gLastCapMs = 0;
 
-static uint64_t gHeapAddr = 0;
-static size_t gHeapSize = 0;
+static uint64_t gHeapAddr = 0; static size_t gHeapSize = 0;
+static uint64_t gRSPoolAddr = 0; static size_t gRSPoolSize = 0;
 static uint64_t gIdleSeen[32]; static int gIdleN = 0;
 static long long gIdleMs = 0;
 static int gIdleTicks = 0;
-static int gIdleInsts = 0;
-static int gIdleCands = 0;
+static int gIdlePR = 0, gIdlePRdice = 0, gIdleRS = 0, gIdleRSk = 0;
 
 static int gCaSeen = 0, gCaDice = 0, gCaDecoded = 0;
 static int gPredOk = 0, gPredMiss = 0, gSeedMatch = 0;
@@ -159,8 +157,7 @@ static BOOL isCodePtr(uint64_t v) {
     return YES;
 }
 
-static void setHeapFromAddr(uint64_t a) {
-    if (gHeapAddr && gHeapSize) return;
+static void regionOf(uint64_t a, uint64_t *baseOut, size_t *sizeOut) {
     vm_address_t addr = a & ~(uint64_t)4095;
     for (int k = 0; k < 64; k++) {
         vm_size_t size = 0;
@@ -174,9 +171,8 @@ static void setHeapFromAddr(uint64_t a) {
         if (kr != KERN_SUCCESS) return;
         if (a >= region && a < region + size) {
             if ((info.protection & VM_PROT_WRITE) && size >= 0x1000 && size <= (vm_size_t)400 * 1024 * 1024) {
-                gHeapAddr = region;
-                gHeapSize = size;
-                logLine([NSString stringWithFormat:@"HEAP base=%llx size=%zu", gHeapAddr, gHeapSize]);
+                *baseOut = region;
+                *sizeOut = size;
             }
             return;
         }
@@ -269,7 +265,7 @@ static void addSeed(uint64_t seed) {
 
 static void captureSeed(void *self) {
     uint64_t a = (uint64_t)self;
-    setHeapFromAddr(a);
+    regionOf(a, &gHeapAddr, &gHeapSize);
     for (int i = 0; i < gSeenN; i++) if (gSeenSelf[i] == a) return;
     if (gSeenN < 16) gSeenSelf[gSeenN++] = a;
     else {
@@ -349,6 +345,7 @@ static uint64_t gU16[16]; static int gU16Cnt;
 static long long gBestSt = -1;
 static int gRegions = 0, gWritableRegions = 0;
 static unsigned long long gRegionBytes = 0, gWritableBytes = 0;
+static int gAllRS = 0, gDiceRS = 0;
 
 static void walkRegions(RegCB cb, BOOL writableOnly) {
     vm_address_t addr = 0;
@@ -448,10 +445,18 @@ static void cbRS(uint8_t *base, size_t len, uint64_t ra) {
             if (!readMem(obj + 0x18, &st, 8)) continue;
             if (!readMem(obj + 0x20, &sd, 8)) continue;
             if (!readMem(obj + 0x28, &it, 8)) continue;
-            if (sd != gRSSeed) continue;
             if (st < 0 || st > 100000000LL) continue;
-            gRSCopies++;
-            if (st > gBestSt) { gBestSt = st; gBestRS = obj; gRSState = st; gRSIter = it; }
+            if (sd == 0) continue;
+            gAllRS++;
+            uint64_t k = (uint64_t)sd ^ gRSSeed;
+            if (sd == gRSSeed) {
+                gDiceRS++;
+                if (st > gBestSt) { gBestSt = st; gBestRS = obj; gRSState = st; gRSIter = it; }
+            } else if (k < (1ULL << 24)) {
+                gIdleRSk++;
+                logLine([NSString stringWithFormat:@"RSK obj=%llx state=%lld seed=%llu iter=%lld k=%llu",
+                         obj, st, sd, it, (unsigned long long)k]);
+            }
         }
     }
 }
@@ -463,29 +468,31 @@ static void cbInst(uint8_t *base, size_t len, uint64_t ra) {
         memcpy(&v, base + off, 8);
         if (v != gPRClass) continue;
         uint64_t oa = ra + off;
-        setHeapFromAddr(oa);
         uint64_t qptr = 0;
         uint32_t c = 0, i = 0, cnt = 0;
         if (!readMem(oa + 0x20, &qptr, 8)) continue;
         if (!readMem(oa + 0x28, &c, 4)) continue;
         if (!readMem(oa + 0x2c, &i, 4)) continue;
         if (!readMem(oa + 0x30, &cnt, 4)) continue;
-        if (cnt != 0 || i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
+        if (i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
         if (qptr < 0x100000000ULL) continue;
         uint32_t Q[16];
         if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
         uint64_t seed = seedFromQ(Q);
         if (!validSeed(seed, Q)) continue;
-        if (!isDiceSeed(seed)) continue;
-        addSeed(seed);
-        logLine([NSString stringWithFormat:@"INSTPR addr=%llx seed=%llu k=%llu st=%lld",
-                 oa, (unsigned long long)seed,
-                 (unsigned long long)(seed ^ gRSSeed), gRSState]);
-        int d1 = 0, d2 = 0;
-        simulate(seed, gRSState, &d1, &d2);
-        logLine([NSString stringWithFormat:@"PREDICT %d,%d st=%lld seed=%llu self=%llx",
-                 d1, d2, gRSState, (unsigned long long)seed, (unsigned long long)oa]);
-        gNextA = d1; gNextB = d2;
+        uint64_t k = seed ^ gRSSeed;
+        if (k < (1ULL << 24)) {
+            addSeed(seed);
+            logLine([NSString stringWithFormat:@"INSTPR addr=%llx cnt=%u seed=%llu k=%llu st=%lld",
+                     oa, cnt, (unsigned long long)seed, (unsigned long long)k, gRSState]);
+            if (cnt == 0) {
+                int d1 = 0, d2 = 0;
+                simulate(seed, gRSState, &d1, &d2);
+                logLine([NSString stringWithFormat:@"PREDICT %d,%d st=%lld seed=%llu self=%llx",
+                         d1, d2, gRSState, (unsigned long long)seed, (unsigned long long)oa]);
+                gNextA = d1; gNextB = d2;
+            }
+        }
     }
 }
 
@@ -505,11 +512,12 @@ static void checkClass(uint64_t cp) {
 }
 
 static void refreshRS(void) {
-    gU16Cnt = 0; gBestRS = 0; gBestSt = -1; gRSCopies = 0;
+    gU16Cnt = 0; gBestRS = 0; gBestSt = -1; gAllRS = 0; gDiceRS = 0; gIdleRSk = 0;
     walkRegions(cbU16, NO);
     walkRegions(cbRS, NO);
-    logLine([NSString stringWithFormat:@"RSSCAN best=%llx st=%lld iter=%lld copies=%d",
-             gBestRS, gRSState, gRSIter, gRSCopies]);
+    logLine([NSString stringWithFormat:@"RSSCAN best=%llx st=%lld iter=%lld all=%d dice=%d rsk=%d",
+             gBestRS, gRSState, gRSIter, gAllRS, gDiceRS, gIdleRSk]);
+    if (gBestRS) regionOf(gBestRS, &gRSPoolAddr, &gRSPoolSize);
 }
 
 static void diagSummary(void) {
@@ -518,10 +526,10 @@ static void diagSummary(void) {
              gDiagPass, gDiagFail, gDiagWarn, gDiagSkip, gDiagUnk]);
     logLine([NSString stringWithFormat:@"[DIAG] uf=%llx hooked=%d calls188=%d calls198=%d",
              gUFBase, gHooked, gHookCalls188, gHookCalls198]);
-    logLine([NSString stringWithFormat:@"[DIAG] rs=%llx st=%lld iter=%lld copies=%d",
-             gBestRS, gRSState, gRSIter, gRSCopies]);
-    logLine([NSString stringWithFormat:@"[DIAG] heap=%llx/%zu idleTicks=%d insts=%d cands=%d",
-             gHeapAddr, gHeapSize, gIdleTicks, gIdleInsts, gIdleCands]);
+    logLine([NSString stringWithFormat:@"[DIAG] rs=%llx st=%lld iter=%lld pool=%llx/%zu",
+             gBestRS, gRSState, gRSIter, gRSPoolAddr, gRSPoolSize]);
+    logLine([NSString stringWithFormat:@"[DIAG] heap=%llx/%zu idleTicks=%d pr=%d prdice=%d rs=%d rsk=%d",
+             gHeapAddr, gHeapSize, gIdleTicks, gIdlePR, gIdlePRdice, gIdleRS, gIdleRSk]);
     logLine([NSString stringWithFormat:@"[DIAG] ca=%d decoded=%d dice=%d predOk=%d predMiss=%d seedMatch=%d",
              gCaSeen, gCaDecoded, gCaDice, gPredOk, gPredMiss, gSeedMatch]);
     logLine([NSString stringWithFormat:@"[DIAG] vt188=%d vt198=%d overlay=%d",
@@ -547,8 +555,8 @@ static void installHooks(void) {
     refreshRS();
     diagPass([NSString stringWithFormat:@"regions readable=%d writable=%d bytes=%llu/%llu",
               gRegions, gWritableRegions, gRegionBytes, gWritableBytes]);
-    if (gBestRS) diagPass([NSString stringWithFormat:@"RandomState st=%lld iter=%lld copies=%d",
-                           gRSState, gRSIter, gRSCopies]);
+    if (gBestRS) diagPass([NSString stringWithFormat:@"RandomState st=%lld iter=%lld all=%d dice=%d rsk=%d",
+                           gRSState, gRSIter, gAllRS, gDiceRS, gIdleRSk]);
     else diagFail(@"RandomState not found");
 
     gPRStrCnt = 0; gClsCnt = 0; gPRClass = 0;
@@ -559,7 +567,7 @@ static void installHooks(void) {
 
     walkRegions(cbInst, YES);
     if (gHeapAddr) diagPass([NSString stringWithFormat:@"heap base=%llx size=%zu", gHeapAddr, gHeapSize]);
-    else diagWarn(@"heap region not set (no PR instance found at install)");
+    else diagWarn(@"heap region not set at install");
 
     uint64_t v188 = 0, v198 = 0;
     readMem(gPRClass + 0x188, &v188, 8);
@@ -625,51 +633,83 @@ static void idleScan(void) {
     if (t - gIdleMs < 2000) return;
     gIdleMs = t;
     gIdleTicks++;
+
+    int pr = 0, prdice = 0;
     vm_offset_t data = 0;
     mach_msg_type_number_t dsz = 0;
-    if (vm_read(mach_task_self(), (vm_address_t)gHeapAddr, (vm_size_t)gHeapSize, &data, &dsz) != KERN_SUCCESS) {
-        if ((gIdleTicks % 5) == 1) diagWarn(@"idle vm_read failed");
-        return;
+    if (vm_read(mach_task_self(), (vm_address_t)gHeapAddr, (vm_size_t)gHeapSize, &data, &dsz) == KERN_SUCCESS) {
+        const uint8_t *base = (const uint8_t *)data;
+        for (size_t off = 0; off + 0x40 <= (size_t)dsz; off += 8) {
+            uint64_t v;
+            memcpy(&v, base + off, 8);
+            if (v != gPRClass) continue;
+            pr++;
+            uint64_t oa = gHeapAddr + off;
+            uint64_t qptr = 0;
+            uint32_t c = 0, i = 0, cnt = 0;
+            if (!readMem(oa + 0x20, &qptr, 8)) continue;
+            if (!readMem(oa + 0x28, &c, 4)) continue;
+            if (!readMem(oa + 0x2c, &i, 4)) continue;
+            if (!readMem(oa + 0x30, &cnt, 4)) continue;
+            if (i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
+            if (qptr < 0x100000000ULL) continue;
+            uint32_t Q[16];
+            if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
+            uint64_t seed = seedFromQ(Q);
+            if (!validSeed(seed, Q)) continue;
+            uint64_t k = seed ^ gRSSeed;
+            if (k >= (1ULL << 24)) continue;
+            prdice++;
+            int dup = 0;
+            for (int j = 0; j < gIdleN; j++) if (gIdleSeen[j] == oa) dup = 1;
+            if (!dup && gIdleN < 32) gIdleSeen[gIdleN++] = oa;
+            if (!dup) {
+                int d1 = 0, d2 = 0;
+                simulate(seed, gRSState, &d1, &d2);
+                logLine([NSString stringWithFormat:@"IDLEPR addr=%llx cnt=%u seed=%llu k=%llu st=%lld pred=%d,%d",
+                         oa, cnt, (unsigned long long)seed, (unsigned long long)k, gRSState, d1, d2]);
+            }
+        }
+        vm_deallocate(mach_task_self(), data, dsz);
     }
-    const uint8_t *base = (const uint8_t *)data;
-    int insts = 0, cands = 0;
-    for (size_t off = 0; off + 0x40 <= (size_t)dsz; off += 8) {
-        uint64_t v;
-        memcpy(&v, base + off, 8);
-        if (v != gPRClass) continue;
-        insts++;
-        uint64_t oa = gHeapAddr + off;
-        uint64_t qptr = 0;
-        uint32_t c = 0, i = 0, cnt = 0;
-        if (!readMem(oa + 0x20, &qptr, 8)) continue;
-        if (!readMem(oa + 0x28, &c, 4)) continue;
-        if (!readMem(oa + 0x2c, &i, 4)) continue;
-        if (!readMem(oa + 0x30, &cnt, 4)) continue;
-        if (cnt != 0 || i > 15 || c == 0 || c > 0x1d0a0f70u) continue;
-        if (qptr < 0x100000000ULL) continue;
-        uint32_t Q[16];
-        if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
-        uint64_t seed = seedFromQ(Q);
-        if (!validSeed(seed, Q)) continue;
-        if (!isDiceSeed(seed)) continue;
-        cands++;
-        int dup = 0;
-        for (int k = 0; k < gIdleN; k++) if (gIdleSeen[k] == oa) dup = 1;
-        if (!dup && gIdleN < 32) gIdleSeen[gIdleN++] = oa;
-        if (!dup) {
-            int d1 = 0, d2 = 0;
-            simulate(seed, gRSState, &d1, &d2);
-            logLine([NSString stringWithFormat:@"IDLE addr=%llx seed=%llu k=%llu st=%lld pred=%d,%d",
-                     oa, (unsigned long long)seed,
-                     (unsigned long long)(seed ^ gRSSeed), gRSState, d1, d2]);
+    gIdlePR = pr; gIdlePRdice = prdice;
+
+    int rs = 0, rsk = 0;
+    if (gRSPoolAddr && gRSPoolSize) {
+        vm_offset_t d2 = 0;
+        mach_msg_type_number_t ds2 = 0;
+        if (vm_read(mach_task_self(), (vm_address_t)gRSPoolAddr, (vm_size_t)gRSPoolSize, &d2, &ds2) == KERN_SUCCESS) {
+            const uint8_t *b2 = (const uint8_t *)d2;
+            for (size_t off = 0; off + 0x40 <= (size_t)ds2; off += 8) {
+                uint64_t v;
+                memcpy(&v, b2 + off, 8);
+                if (v < 0x10000ULL) continue;
+                int isCtx = 0;
+                for (int j = 0; j < gU16Cnt; j++) if (v == gU16[j]) isCtx = 1;
+                if (!isCtx) continue;
+                uint64_t obj = gRSPoolAddr + off - 0x10;
+                long long st = 0, it = 0;
+                unsigned long long sd = 0;
+                if (!readMem(obj + 0x18, &st, 8)) continue;
+                if (!readMem(obj + 0x20, &sd, 8)) continue;
+                if (!readMem(obj + 0x28, &it, 8)) continue;
+                if (st < 0 || st > 100000000LL || sd == 0) continue;
+                rs++;
+                uint64_t k = (uint64_t)sd ^ gRSSeed;
+                if (k != 0 && k < (1ULL << 24)) {
+                    rsk++;
+                    logLine([NSString stringWithFormat:@"IDLERS obj=%llx state=%lld seed=%llu iter=%lld k=%llu",
+                             obj, st, sd, it, (unsigned long long)k]);
+                }
+            }
+            vm_deallocate(mach_task_self(), d2, ds2);
         }
     }
-    vm_deallocate(mach_task_self(), data, dsz);
-    gIdleInsts = insts;
-    gIdleCands = cands;
+    gIdleRS = rs; gIdleRSk = rsk;
+
     if ((gIdleTicks % 5) == 1)
-        logLine([NSString stringWithFormat:@"IDLE tick=%d insts=%d cands=%d st=%lld",
-                 gIdleTicks, insts, cands, gRSState]);
+        logLine([NSString stringWithFormat:@"IDLE tick=%d pr=%d prdice=%d rs=%d rsk=%d st=%lld heap=%llx/%zu",
+                 gIdleTicks, pr, prdice, rs, rsk, gRSState, gHeapAddr, gHeapSize]);
 }
 
 #pragma mark - pref watcher
@@ -1063,7 +1103,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE71 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE73 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
