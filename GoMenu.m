@@ -36,6 +36,7 @@ static int gNextA = 0, gNextB = 0;
 
 static uint64_t gSeenSelf[16]; static int gSeenN = 0;
 static uint64_t gSeedRing[16]; static int gSeedRingN = 0;
+static uint64_t gDiceSelf = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -170,6 +171,11 @@ static BOOL validSeed(uint64_t seed, const uint32_t *Q) {
     return YES;
 }
 
+static BOOL isDiceSeed(uint64_t seed) {
+    uint64_t k = seed ^ gRSSeed;
+    return k < (1ULL << 24);
+}
+
 static void simulate(uint64_t seed, long long state, int *a, int *b) {
     if (state < 0 || state > 2000000) return;
     uint32_t Q[16];
@@ -222,22 +228,26 @@ static void captureSeed(void *self) {
     if (!readMem(qptr + 0x20, Q, sizeof(Q))) return;
     uint64_t seed = seedFromQ(Q);
     if (!validSeed(seed, Q)) return;
+    if (!isDiceSeed(seed)) return;
     addSeed(seed);
 
     char tmp[512];
     int n = snprintf(tmp, sizeof(tmp),
-                     "NEWPR self=%llx c=%u i=%u seed=%llu Q0=%08x Q15=%08x st=%lld",
+                     "NEWPR self=%llx c=%u i=%u seed=%llu k=%llu st=%lld",
                      (unsigned long long)a, c, i,
-                     (unsigned long long)seed, Q[0], Q[15], gRSState);
+                     (unsigned long long)seed,
+                     (unsigned long long)(seed ^ gRSSeed), gRSState);
     putBuf(0, tmp, n);
 
     long long st = gRSState;
     int d1 = 0, d2 = 0;
     simulate(seed, st, &d1, &d2);
-    n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu",
-                 d1, d2, st, (unsigned long long)seed);
+    n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu self=%llx",
+                 d1, d2, st, (unsigned long long)seed, (unsigned long long)a);
     putBuf(1, tmp, n);
-    gNextA = d1; gNextB = d2;
+    if (gDiceSelf == 0 || gDiceSelf == a) {
+        gNextA = d1; gNextB = d2;
+    }
 }
 
 static uint32_t hook188(void *self) {
@@ -398,13 +408,15 @@ static void cbInst(uint8_t *base, size_t len, uint64_t ra) {
         if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
         uint64_t seed = seedFromQ(Q);
         if (!validSeed(seed, Q)) continue;
+        if (!isDiceSeed(seed)) continue;
         addSeed(seed);
-        logLine([NSString stringWithFormat:@"INSTPR addr=%llx seed=%llu st=%lld",
-                 oa, (unsigned long long)seed, gRSState]);
+        logLine([NSString stringWithFormat:@"INSTPR addr=%llx seed=%llu k=%llu st=%lld",
+                 oa, (unsigned long long)seed,
+                 (unsigned long long)(seed ^ gRSSeed), gRSState]);
         int d1 = 0, d2 = 0;
         simulate(seed, gRSState, &d1, &d2);
-        logLine([NSString stringWithFormat:@"PREDICT %d,%d st=%lld seed=%llu",
-                 d1, d2, gRSState, (unsigned long long)seed]);
+        logLine([NSString stringWithFormat:@"PREDICT %d,%d st=%lld seed=%llu self=%llx",
+                 d1, d2, gRSState, (unsigned long long)seed, (unsigned long long)oa]);
         gNextA = d1; gNextB = d2;
     }
 }
@@ -855,7 +867,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE64 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE65 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
