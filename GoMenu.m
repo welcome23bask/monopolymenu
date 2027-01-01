@@ -25,12 +25,12 @@ static NSString *gInfo;
 static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
-static volatile int gSeenNew = 0;
-static uint32_t gNewQ[16];
+static volatile int gSeen = 0;
 static char gBuf[4][512];
 static volatile int gBufLen[4];
 
-static long long gRSState = 74;
+static uint64_t gBestRS = 0;
+static long long gRSState = 0;
 static unsigned long long gRSSeed = 18446744072600298928ULL;
 static long long gRSIter = 1;
 static int gNextA = 0, gNextB = 0;
@@ -149,10 +149,10 @@ static uint32_t inv_xs(uint32_t y) {
     return x;
 }
 
-static void seedFromQ(const uint32_t *Q, uint64_t *seedOut) {
+static uint64_t seedFromQ(const uint32_t *Q) {
     uint32_t lo = inv_xs(Q[0]);
     uint32_t hi = Q[15] ^ lo;
-    *seedOut = ((uint64_t)hi << 32) | lo;
+    return ((uint64_t)hi << 32) | lo;
 }
 
 static void simulate(uint64_t seed, long long state, int *a, int *b) {
@@ -180,65 +180,63 @@ static void putBuf(int slot, const char *s, int len) {
     gBufLen[slot] = len;
 }
 
-static uint32_t hook198(void *self, int a, int b) {
-    if (gSeenNew < 2) {
-        uint64_t qptr = 0;
-        uint32_t c = 0, i = 0, cnt = 0;
-        readMem((uint64_t)self + 0x20, &qptr, 8);
-        readMem((uint64_t)self + 0x28, &c, 4);
-        readMem((uint64_t)self + 0x2c, &i, 4);
-        readMem((uint64_t)self + 0x30, &cnt, 4);
-        if (cnt == 0 && qptr >= 0x100000000ULL) {
-            uint32_t Q[16];
-            if (readMem(qptr + 0x20, Q, sizeof(Q))) {
-                memcpy(gNewQ, Q, sizeof(Q));
-                uint64_t seed = 0;
-                seedFromQ(Q, &seed);
-                char tmp[512];
-                int n = snprintf(tmp, sizeof(tmp),
-                                 "NEWPR self=%llx c=%u i=%u seed=%llu Q0=%08x Q15=%08x",
-                                 (unsigned long long)(uint64_t)self, c, i,
-                                 (unsigned long long)seed, Q[0], Q[15]);
-                putBuf(0, tmp, n);
-                int d1 = 0, d2 = 0;
-                simulate(seed, gRSState, &d1, &d2);
-                n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu",
-                             d1, d2, gRSState, (unsigned long long)seed);
-                putBuf(1, tmp, n);
-                gNextA = d1; gNextB = d2;
-                gSeenNew++;
-            }
-        }
+static void captureSeed(void *self) {
+    if (gSeen) return;
+    uint64_t qptr = 0;
+    uint32_t c = 0, i = 0, cnt = 0;
+    readMem((uint64_t)self + 0x20, &qptr, 8);
+    readMem((uint64_t)self + 0x28, &c, 4);
+    readMem((uint64_t)self + 0x2c, &i, 4);
+    readMem((uint64_t)self + 0x30, &cnt, 4);
+    if (cnt != 0 || qptr < 0x100000000ULL) return;
+    uint32_t Q[16];
+    if (!readMem(qptr + 0x20, Q, sizeof(Q))) return;
+    uint64_t seed = seedFromQ(Q);
+    gSeen = 1;
+
+    char tmp[512];
+    int n = snprintf(tmp, sizeof(tmp),
+                     "NEWPR self=%llx c=%u i=%u seed=%llu Q0=%08x Q15=%08x",
+                     (unsigned long long)(uint64_t)self, c, i,
+                     (unsigned long long)seed, Q[0], Q[15]);
+    putBuf(0, tmp, n);
+
+    long long st = gRSState;
+    if (gBestRS) {
+        long long s2 = 0;
+        if (readMem(gBestRS + 0x18, &s2, 8) && s2 >= 0 && s2 < 100000000LL) st = s2;
     }
-    uint32_t (*orig)(void *, int, int) = (uint32_t (*)(void *, int, int))gOrig198;
-    if (!orig) return 0;
-    return orig(self, a, b);
+    int d1 = 0, d2 = 0;
+    simulate(seed, st, &d1, &d2);
+    n = snprintf(tmp, sizeof(tmp), "PREDICT %d,%d st=%lld seed=%llu",
+                 d1, d2, st, (unsigned long long)seed);
+    putBuf(1, tmp, n);
+    gNextA = d1; gNextB = d2;
 }
 
 static uint32_t hook188(void *self) {
-    if (gSeenNew < 2) {
-        uint32_t c = 0, i = 0, cnt = 0;
-        readMem((uint64_t)self + 0x28, &c, 4);
-        readMem((uint64_t)self + 0x2c, &i, 4);
-        readMem((uint64_t)self + 0x30, &cnt, 4);
-        if (cnt == 0) {
-            char tmp[256];
-            int n = snprintf(tmp, sizeof(tmp), "PRE self=%llx c=%u i=%u cnt=%u",
-                             (unsigned long long)(uint64_t)self, c, i, cnt);
-            putBuf(2, tmp, n);
-        }
-    }
+    captureSeed(self);
     uint32_t (*orig)(void *) = (uint32_t (*)(void *))gOrig188;
     if (!orig) return 0;
     return orig(self);
 }
 
+static uint32_t hook198(void *self, int a, int b) {
+    captureSeed(self);
+    uint32_t (*orig)(void *, int, int) = (uint32_t (*)(void *, int, int))gOrig198;
+    if (!orig) return 0;
+    return orig(self, a, b);
+}
+
 static void flushBufs(void) {
-    for (int n = 0; n < 3; n++) {
+    for (int n = 0; n < 2; n++) {
         if (gBufLen[n] > 0) {
             int len = gBufLen[n];
             gBufLen[n] = 0;
-            logLine([NSString stringWithUTF8String:gBuf[n]]);
+            char tmp[513];
+            memcpy(tmp, gBuf[n], len);
+            tmp[len] = 0;
+            logLine([NSString stringWithUTF8String:tmp]);
         }
     }
 }
@@ -251,7 +249,7 @@ static uint64_t gPRStr[8]; static int gPRStrCnt;
 static uint64_t gCls[16]; static int gClsCnt;
 static uint64_t gPRClass = 0;
 static uint64_t gU16[16]; static int gU16Cnt;
-static uint64_t gBestRS = 0; static long long gBestSt = -1;
+static long long gBestSt = -1;
 
 static void walkRegions(RegCB cb, BOOL writableOnly) {
     vm_address_t addr = 0;
@@ -784,7 +782,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE59 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE60 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
