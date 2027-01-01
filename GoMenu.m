@@ -7,6 +7,7 @@
 #import <time.h>
 #import <string.h>
 #import <stdio.h>
+#import <stdlib.h>
 #import <unistd.h>
 #import <sys/time.h>
 #import <Security/Security.h>
@@ -19,10 +20,16 @@ static NSMutableSet *gSeenCa;
 static NSMutableArray *gTable;
 static int gCaCount, gRollCount;
 static int gLastGo = -1;
-static NSString *gNextStr;
 static NSString *gScanInfo;
 static volatile int gScanBusy = 0;
 static BOOL gLoadedScan = NO;
+
+static uint64_t gRSObj = 0;
+static long long gRSState = 0;
+static unsigned long long gRSSeed = 0;
+static long long gRSIter = 0;
+static int gNextA = 0, gNextB = 0;
+static int gPredA = 0, gPredB = 0;
 
 static void logInit(void) {
     gT0 = time(NULL);
@@ -75,10 +82,11 @@ static void updateStat(NSString *t, UIColor *c) {
 }
 
 static void refreshPrediction(void) {
-    NSString *next = gNextStr.length ? gNextStr : @"?";
+    NSString *next = (gNextA > 0 && gNextB > 0) ?
+        [NSString stringWithFormat:@"%d,%d", gNextA, gNextB] : @"?";
     updateLabel([NSString stringWithFormat:@"NEXT: %@  (#%d)", next, gRollCount + 1]);
-    updateStat([NSString stringWithFormat:@"learned: %lu ca: %d %@",
-                (unsigned long)gTable.count, gCaCount, gScanInfo ?: @"scan: -"], UIColor.whiteColor);
+    updateStat([NSString stringWithFormat:@"st:%lld sd:%llx %@",
+                gRSState, gRSSeed & 0xFFFFFFFFFFULL, gScanInfo ?: @"-"], UIColor.whiteColor);
 }
 
 #pragma mark - helpers
@@ -179,7 +187,7 @@ static BOOL scanDice(const uint8_t *b, NSUInteger n, int depth, int *d1, int *d2
     return NO;
 }
 
-#pragma mark - memory scan
+#pragma mark - memory helpers
 
 static BOOL readMem(uint64_t addr, void *buf, size_t len) {
     vm_size_t out = 0;
@@ -194,10 +202,104 @@ static NSString *hexOf(const uint8_t *b, size_t n) {
     return h;
 }
 
+static BOOL classNameOf(uint64_t klass, char *out, size_t n) {
+    if (klass < 0x100000000ULL) return NO;
+    uint64_t np = 0;
+    if (!readMem(klass + 0x10, &np, 8)) return NO;
+    if (np < 0x100000000ULL) return NO;
+    if (!readMem(np, out, n - 1)) return NO;
+    out[n - 1] = 0;
+    return out[0] != 0;
+}
+
+static BOOL isDiceString(uint64_t s) {
+    if (s < 0x100000000ULL) return NO;
+    int32_t ln = 0;
+    if (!readMem(s + 0x10, &ln, 4)) return NO;
+    if (ln != 9) return NO;
+    uint8_t ch[18];
+    if (!readMem(s + 0x14, ch, 18)) return NO;
+    static const uint8_t pat[18] = {'D',0,'I',0,'C',0,'E',0,'_',0,'R',0,'O',0,'L',0,'L',0};
+    return memcmp(ch, pat, 18) == 0;
+}
+
+#pragma mark - CMWC
+
+static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx) {
+    uint32_t i = (*idx + 1) & 15;
+    uint64_t t = (uint64_t)Q[i] * 0x1d0a0f6eULL + (uint64_t)(*c);
+    uint32_t cn = (uint32_t)(t >> 32);
+    uint32_t x = (uint32_t)(t & 0xFFFFFFFFu) + cn;
+    if (cn > x) { cn++; x++; }
+    Q[i] = 0xFFFFFFFEu - x;
+    *c = cn;
+    *idx = i;
+}
+
+static void runStream(uint64_t seed, int mode, uint32_t *out, int n) {
+    uint32_t Q[16];
+    memset(Q, 0, sizeof(Q));
+    uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
+    int iters = (mode == 3) ? 15 : 16;
+    for (int i = 0; i < iters; i++) {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        Q[i] = s;
+    }
+    uint32_t hi = (uint32_t)(seed >> 32), lo = (uint32_t)(seed & 0xFFFFFFFFu);
+    if (mode == 0 || mode == 3) Q[15] = hi ^ lo;
+    else if (mode == 1) Q[15] ^= (hi ^ lo);
+    uint32_t c = 362436, idx = 15;
+    for (int i = 0; i < n; i++) {
+        cmwcStep(Q, &c, &idx);
+        out[i] = Q[idx];
+    }
+}
+
+static void logSims(void) {
+    uint64_t eff = gRSSeed ^ (uint64_t)gRSIter;
+    long long st = gRSState;
+    logLine([NSString stringWithFormat:@"RS obj=%llx state=%lld seed=%llu iter=%lld eff=%llu",
+             gRSObj, st, gRSSeed, gRSIter, eff]);
+    if (st < 0 || st > 2000000) { logLine(@"SIM state out of range"); return; }
+    int n = (int)st + 5;
+    uint32_t *vals = malloc(sizeof(uint32_t) * n);
+    if (!vals) return;
+    for (int m = 0; m < 4; m++) {
+        runStream(eff, m, vals, n);
+        int d1 = 1 + (int)(((uint64_t)vals[st] * 6) >> 32);
+        int d2 = 1 + (int)(((uint64_t)vals[st + 1] * 6) >> 32);
+        NSMutableString *sv = [NSMutableString string];
+        for (int k = (int)st - 2; k <= (int)st + 3; k++)
+            if (k >= 0 && k < n) [sv appendFormat:@"%08x ", vals[k]];
+        logLine([NSString stringWithFormat:@"SIM m=%d st=%lld dice=%d,%d vals=%s", m, st, d1, d2, sv.UTF8String]);
+        if (m == 0) { gNextA = d1; gNextB = d2; gPredA = d1; gPredB = d2; }
+    }
+    free(vals);
+    refreshPrediction();
+}
+
+static BOOL readRS(void) {
+    if (!gRSObj) return NO;
+    long long st = 0, it = 0;
+    unsigned long long sd = 0;
+    if (!readMem(gRSObj + 0x18, &st, 8)) return NO;
+    if (!readMem(gRSObj + 0x20, &sd, 8)) return NO;
+    if (!readMem(gRSObj + 0x28, &it, 8)) return NO;
+    if (st < 0 || st > 100000000LL) return NO;
+    if (sd == 0) return NO;
+    if (it < 0 || it > 1000000LL) return NO;
+    gRSState = st; gRSSeed = sd; gRSIter = it;
+    return YES;
+}
+
+#pragma mark - memory scan
+
 static uint64_t gU16Objs[16];
 static int gU16Cnt;
-static uint64_t gRObjs[32];
-static int gRObjCnt;
+static uint64_t gRSObjs[32];
+static int gRSObjCnt;
 static unsigned long long gPassBytes;
 
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
@@ -242,16 +344,14 @@ static void cbU16(uint8_t *base, size_t len, uint64_t ra) {
         if (!(readMem(obj + 0x10, &ln, 4) && ln == 9)) {
             uint64_t alt = hit - 0x10;
             if (readMem(alt + 0x10, &ln, 4) && ln == 9) obj = alt;
+            else continue;
         }
         int dup = 0;
         for (int j = 0; j < gU16Cnt; j++) if (gU16Objs[j] == obj) dup = 1;
         if (dup) continue;
         if (gU16Cnt >= 16) continue;
         gU16Objs[gU16Cnt++] = obj;
-        uint8_t head[0x20];
-        NSString *hs = @"";
-        if (readMem(obj, head, sizeof(head))) hs = hexOf(head, 0x20);
-        logLine([NSString stringWithFormat:@"U16 hit=%llx obj=%llx len=%d %@", hit, obj, ln, hs]);
+        logLine([NSString stringWithFormat:@"U16 obj=%llx", obj]);
     }
 }
 
@@ -262,16 +362,27 @@ static void cbRef(uint8_t *base, size_t len, uint64_t ra) {
         if (v < 0x10000ULL) continue;
         for (int j = 0; j < gU16Cnt; j++) {
             if (v != gU16Objs[j]) continue;
-            if (gRObjCnt >= 32) continue;
+            if (gRSObjCnt >= 32) continue;
             uint64_t loc = ra + off;
             int dup = 0;
-            for (int k = 0; k < gRObjCnt; k++) if (gRObjs[k] == loc) dup = 1;
+            for (int k = 0; k < gRSObjCnt; k++) if (gRSObjs[k] == loc) dup = 1;
             if (dup) continue;
-            gRObjs[gRObjCnt++] = loc;
-            logLine([NSString stringWithFormat:@"RREF loc=%llx", loc]);
-            uint8_t win[0x80];
-            if (readMem(loc - 0x20, win, sizeof(win)))
-                logLine([NSString stringWithFormat:@"RWIN %llx %@", loc - 0x20, hexOf(win, 0x80)]);
+            gRSObjs[gRSObjCnt++] = loc;
+            uint64_t obj = loc - 0x10;
+            uint64_t klass = 0;
+            long long st = 0, it = 0;
+            unsigned long long sd = 0;
+            if (!readMem(obj, &klass, 8)) continue;
+            char cn[64]; cn[0] = 0;
+            classNameOf(klass, cn, sizeof(cn));
+            if (!readMem(obj + 0x18, &st, 8)) st = -1;
+            if (!readMem(obj + 0x20, &sd, 8)) sd = 0;
+            if (!readMem(obj + 0x28, &it, 8)) it = -1;
+            logLine([NSString stringWithFormat:@"RS obj=%llx cls=%s state=%lld seed=%llu iter=%lld",
+                     obj, cn, st, sd, it]);
+            if (gRSObj == 0 && st >= 0 && st < 100000000LL && sd != 0 && it >= 0 && it < 1000000LL) {
+                gRSObj = obj;
+            }
         }
     }
 }
@@ -280,23 +391,38 @@ static void scanForPR(void) {
     if (gScanBusy) { logLine(@"SCAN skipped busy"); return; }
     gScanBusy = 1;
     @try {
-        gU16Cnt = 0; gRObjCnt = 0;
-        gScanInfo = @"scan: run";
+        gU16Cnt = 0; gRSObjCnt = 0; gRSObj = 0;
+        gScanInfo = @"scan";
         refreshPrediction();
 
         walkRegions(cbU16, NO);
         logLine([NSString stringWithFormat:@"U16PASS bytes=%llu objs=%d", gPassBytes, gU16Cnt]);
 
         walkRegions(cbRef, NO);
-        logLine([NSString stringWithFormat:@"RREFPASS bytes=%llu refs=%d", gPassBytes, gRObjCnt]);
+        logLine([NSString stringWithFormat:@"REFPASS bytes=%llu objs=%d", gPassBytes, gRSObjCnt]);
 
-        gScanInfo = [NSString stringWithFormat:@"u%d r%d", gU16Cnt, gRObjCnt];
-        logLine([NSString stringWithFormat:@"SCAN done u16=%d refs=%d", gU16Cnt, gRObjCnt]);
+        if (readRS()) {
+            logSims();
+            gScanInfo = @"ok";
+        } else {
+            gScanInfo = @"noRS";
+            logLine(@"NO RandomState found");
+        }
         refreshPrediction();
     } @catch (NSException *e) {
         logLine([NSString stringWithFormat:@"SCAN exc %@", e.reason]);
     }
     gScanBusy = 0;
+}
+
+static void refreshRS(void) {
+    @try {
+        if (!gRSObj) { scanForPR(); return; }
+        if (!readRS()) { logLine(@"RS read fail -> rescan"); gRSObj = 0; scanForPR(); return; }
+        logSims();
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"RS exc %@", e.reason]);
+    }
 }
 
 #pragma mark - pref watcher
@@ -361,6 +487,9 @@ static void pollCa(void) {
             if (scanDice((const uint8_t *)dec.bytes + off, dec.length - (NSUInteger)off, 0, &d1, &d2)) {
                 NSString *pair = [NSString stringWithFormat:@"%d,%d", d1, d2];
                 logLine([NSString stringWithFormat:@"DICE %@ %@", n, pair]);
+                logLine([NSString stringWithFormat:@"CHK pred=%d,%d real=%d,%d %@",
+                         gPredA, gPredB, d1, d2,
+                         (gPredA == d1 && gPredB == d2) ? @"MATCH" : @"MISS"]);
                 if (gRollCount >= 1) {
                     while ((int)gTable.count < gRollCount) [gTable addObject:@"?"];
                     gTable[gRollCount - 1] = pair;
@@ -368,8 +497,8 @@ static void pollCa(void) {
                     [[NSUserDefaults standardUserDefaults] synchronize];
                     logLine([NSString stringWithFormat:@"LEARN #%d = %@", gRollCount, pair]);
                 }
-                gNextStr = nil;
-                refreshPrediction();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
             }
         }
         for (NSString *n in gSeenCa.allObjects) {
@@ -527,6 +656,7 @@ static void installNetHooks(void) {
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN tapped");
     updateLabel(@"SCANNING");
+    gRSObj = 0;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
 @end
@@ -581,7 +711,7 @@ static void buildOverlay(void) {
         gStat = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, 320, 44)];
         gStat.text = @"watching";
         gStat.textColor = UIColor.whiteColor;
-        gStat.font = [UIFont boldSystemFontOfSize:13];
+        gStat.font = [UIFont boldSystemFontOfSize:12];
         gStat.textAlignment = NSTextAlignmentCenter;
         gStat.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
         [gWin.rootViewController.view addSubview:gStat];
@@ -613,7 +743,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE32 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE33 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
@@ -622,6 +752,4 @@ __attribute__((constructor)) static void start(void) {
                    dispatch_get_main_queue(), ^{ buildOverlay(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(0, 0), ^{ startWatcher(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(0, 0), ^{ scanForPR(); });
 }
