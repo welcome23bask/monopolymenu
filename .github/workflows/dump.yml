@@ -23,7 +23,7 @@ jobs:
           dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out 2>&1 | tail -3 || true
           ls -la dumper/dump.cs
 
-      - name: disasm4
+      - name: disasm5
         run: |
           pip install capstone --quiet
           python3 - <<'PY'
@@ -69,11 +69,8 @@ jobs:
               for ins in md.disasm(d[o:o+n], a):
                   print("  %08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
 
-          dis(0x267b330, 0xE0,  "RandomStateDecorator .ctor(RandomState)")
-          dis(0x267b414, 0x180, "RandomStateDecorator .ctor(RandomState, Nullable<int>)")
-          dis(0x267a338, 0x90,  "ThreadSafeRandom.PseudoProject(int,int)")
-          dis(0x267a3c8, 0x90,  "ThreadSafeRandom.PseudoProject(long,int)")
-          dis(0x267a458, 0xC0,  "ThreadSafeRandom.PseudoProject(string,int,int)")
-          dis(0x267a1a8, 0x90,  "ThreadSafeRandom.Project(int,int)")
+          dis(0x267a634, 0x200, "CappedDecorator .ctor(state,cap,offset) FULL")
+          dis(0x267be8c, 0x180, "GetCappedRandomForContextWithOffset")
+          dis(0x267b414, 0x300, "RandomStateDecorator .ctor(state,offset) FULL")
           print("DONE")
           PY
