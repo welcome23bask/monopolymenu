@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: back
+      - name: rel
         run: |
           python3 - <<'EOF'
           MASK = 0xFFFFFFFF
@@ -26,6 +26,17 @@ jobs:
               x ^= (x << 13) & MASK
               x ^= (x << 26) & MASK
               return x & MASK
+
+          def step(Q, c, i):
+              i = (i + 1) & 15
+              t = Q[i] * M + c
+              c = (t >> 32) & MASK
+              x = ((t & MASK) + c) & MASK
+              if c > x:
+                  c = (c + 1) & MASK
+                  x = (x + 1) & MASK
+              Q[i] = (0xFFFFFFFE - x) & MASK
+              return c, i
 
           def inv_step(Q, c_after, i_after):
               i = (i_after - 1) & 15
@@ -59,45 +70,59 @@ jobs:
               Qv[15] = ((seed >> 32) & MASK) ^ (seed & MASK)
               return (Qv == Q), seed
 
-          def step(Q, c, i):
-              i = (i + 1) & 15
-              t = Q[i] * M + c
-              c = (t >> 32) & MASK
-              x = ((t & MASK) + c) & MASK
-              if c > x:
-                  c = (c + 1) & MASK
-                  x = (x + 1) & MASK
-              Q[i] = (0xFFFFFFFE - x) & MASK
-              return c, i
+          Q76 = [0xc4ba0a24,0x04057132,0x150c660b,0x52df0963,0xfb91fdbf,0xa34aa9bd,
+                 0x2d36591b,0x02819e2b,0x266d748f,0xb94fcdfb,0x89953991,0x57b976b3,
+                 0xafe1a252,0x7b05d44c,0x6bbe39c9,0x0d05fcf3]
+          c76, i76 = 137769913, 11
 
-          def dice(v):
-              return 1 + ((v * 6) >> 32)
+          Q78 = [0xa757e276,0x81dcde0d,0x093dc24f,0x9eca2c1f,0xcba22f5f,0xd670350d,
+                 0xcc5945a4,0xf8c54aa6,0xbf74ec4a,0xd0ab9d64,0x6e87aced,0xc63445ab,
+                 0xeb03b293,0xf16c8743,0x54d255f4,0x735c3fdc]
+          c78, i78 = 203073432, 13
 
-          QC = [0x7d55c062,0x479a6fd4,0x0f28515e,0xeaec6857,0x0597dc51,0x6a8bda23,
-                0xe4cc3020,0x4d30c13b,0x93c533f5,0xca842c0a,0x4e6245fd,0x5c5472d5,
-                0x193cec4e,0x845168d8,0x83f73355,0xed3014dc]
-          cC, iC = 344956493, 9
+          # is Q78 == step2(Q76)?
+          Q = Q76[:]
+          c, i = c76, i76
+          for _ in range(2):
+              c, i = step(Q, c, i)
+          print("Q78 == step2(Q76):", Q == Q78 and c == c78 and i == i78)
+          print("  got c=%d i=%d" % (c, i), "want c=%d i=%d" % (c78, i78))
 
-          states = [(QC[:], cC, iC)]
-          for n in range(2000):
-              nxt = []
-              for Q, c, i in states:
-                  for qp, cp, ip in inv_step(Q, c, i):
-                      Q2 = Q[:]
-                      Q2[ip] = qp
-                      nxt.append((Q2, cp, ip))
-              if not nxt:
-                  print("dead end at", n)
-                  break
-              if len(nxt) > 8:
-                  nxt = nxt[:8]
-              states = nxt
-              for Q, c, i in states:
-                  ok, seed = seeded(Q)
-                  if ok:
-                      print("ORIGIN steps_back=%d seed=%016x c=%d i=%d" % (n + 1, seed, c, i))
-              if n % 20 == 0:
-                  Q0, c0, i0 = states[0]
-                  print("n=%d i=%d c=%d Q0=%08x Q15=%08x" % (n + 1, i0, c0, Q0[0], Q0[15]))
+          # seeded check on Q76 / Q78 directly
+          print("Q76 seeded:", seeded(Q76))
+          print("Q78 seeded:", seeded(Q78))
+
+          # walk back from Q76 and Q78 looking for a seeded state
+          for nm, Q0, c0, i0 in (("Q76", Q76, c76, i76), ("Q78", Q78, c78, i78)):
+              states = [(Q0[:], c0, i0)]
+              found = False
+              for n in range(1, 400):
+                  nxt = []
+                  for Qs, cs, is_ in states:
+                      for qp, cp, ip in inv_step(Qs, cs, is_):
+                          Q2 = Qs[:]
+                          Q2[ip] = qp
+                          nxt.append((Q2, cp, ip))
+                  if not nxt:
+                      break
+                  states = nxt[:8]
+                  for Qs, cs, is_ in states:
+                      ok, seed = seeded(Qs)
+                      if ok:
+                          print("%s ORIGIN back=%d seed=%016x c=%d i=%d" % (nm, n, seed, cs, is_))
+                          found = True
+                  if found:
+                      break
+              if not found:
+                  print(nm, "no origin in 400")
+
+          print("=== dice around 74..79 from Q76 ===")
+          Q = Q76[:]
+          c, i = c76, i76
+          out = []
+          for k in range(4):
+              c, i = step(Q, c, i)
+              out.append(1 + ((Q[i] * 6) >> 32))
+          print(out)
           print("DONE")
           EOF
