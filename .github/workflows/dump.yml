@@ -16,17 +16,16 @@ jobs:
           echo "META=$META" >> "$GITHUB_ENV"
           echo "BIN=[$BIN]"
           echo "META=[$META]"
-          ls -la "$BIN" "$META" 2>&1 || true
 
       - name: dumper
-        env:
-          DOTNET_ROLL_FORWARD: LatestMajor
         run: |
-          URL=https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net6-v6.7.46.zip
+          URL=https://github.com/c01ns/Il2CppDumper/releases/download/v39.1/Il2CppDumper-win-x64-net8-v39.1.zip
           curl -sL -o dumper.zip "$URL"
           unzip -q -o dumper.zip -d dumper
-          echo "--- run ---"
-          dotnet dumper/Il2CppDumper.dll "$BIN" "$META" out 2>&1 | tail -40 || true
+          find dumper -maxdepth 2 -type f | head -20
+          DLL=$(find dumper -name "Il2CppDumper.dll" | head -1)
+          echo "DLL=[$DLL]"
+          dotnet "$DLL" "$BIN" "$META" out 2>&1 | tail -40 || true
           ls -la out 2>&1 || true
 
       - name: classes
