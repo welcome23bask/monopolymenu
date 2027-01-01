@@ -31,6 +31,9 @@ static long long gRSIter = 0;
 static int gNextA = 0, gNextB = 0;
 static int gPredA = 0, gPredB = 0;
 
+static uint64_t gUBase = 0;
+static uint32_t gConstC = 362436, gConstI = 15;
+
 static void logInit(void) {
     gT0 = time(NULL);
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -85,8 +88,8 @@ static void refreshPrediction(void) {
     NSString *next = (gNextA > 0 && gNextB > 0) ?
         [NSString stringWithFormat:@"%d,%d", gNextA, gNextB] : @"?";
     updateLabel([NSString stringWithFormat:@"NEXT: %@  (#%d)", next, gRollCount + 1]);
-    updateStat([NSString stringWithFormat:@"st:%lld sd:%llx %@",
-                gRSState, gRSSeed & 0xFFFFFFFFFFULL, gScanInfo ?: @"-"], UIColor.whiteColor);
+    updateStat([NSString stringWithFormat:@"st:%lld c:%u i:%u %@",
+                gRSState, gConstC, gConstI, gScanInfo ?: @"-"], UIColor.whiteColor);
 }
 
 #pragma mark - helpers
@@ -212,15 +215,35 @@ static BOOL classNameOf(uint64_t klass, char *out, size_t n) {
     return out[0] != 0;
 }
 
-static BOOL isDiceString(uint64_t s) {
-    if (s < 0x100000000ULL) return NO;
-    int32_t ln = 0;
-    if (!readMem(s + 0x10, &ln, 4)) return NO;
-    if (ln != 9) return NO;
-    uint8_t ch[18];
-    if (!readMem(s + 0x14, ch, 18)) return NO;
-    static const uint8_t pat[18] = {'D',0,'I',0,'C',0,'E',0,'_',0,'R',0,'O',0,'L',0,'L',0};
-    return memcmp(ch, pat, 18) == 0;
+#pragma mark - ctor constant
+
+static void readCtorConst(void) {
+    @try {
+        void *sym = dlsym(RTLD_DEFAULT, "il2cpp_init");
+        if (!sym) sym = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+        if (!sym) sym = dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
+        if (!sym) sym = dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+        if (!sym) { logLine(@"NO il2cpp sym"); return; }
+        Dl_info di;
+        if (!dladdr(sym, &di) || !di.dli_fbase) { logLine(@"dladdr fail"); return; }
+        gUBase = (uint64_t)di.dli_fbase;
+        logLine([NSString stringWithFormat:@"BASE %llx", gUBase]);
+        uint8_t code[16];
+        if (readMem(gUBase + 0x2679110ULL, code, 16))
+            logLine([NSString stringWithFormat:@"CMWCCODE %@", hexOf(code, 16)]);
+        else
+            logLine(@"CMWCCODE read fail");
+        uint32_t cv[2] = {0, 0};
+        if (readMem(gUBase + 0x6451620ULL, cv, 8)) {
+            gConstC = cv[0];
+            gConstI = cv[1];
+            logLine([NSString stringWithFormat:@"CONST c=%u i=%u", gConstC, gConstI]);
+        } else {
+            logLine(@"CONST read fail");
+        }
+    } @catch (NSException *e) {
+        logLine([NSString stringWithFormat:@"CONST exc %@", e.reason]);
+    }
 }
 
 #pragma mark - CMWC
@@ -236,21 +259,19 @@ static void cmwcStep(uint32_t *Q, uint32_t *c, uint32_t *idx) {
     *idx = i;
 }
 
-static void runStream(uint64_t seed, int mode, uint32_t *out, int n) {
+static void runStream(uint64_t seed, uint32_t c0, uint32_t i0, uint32_t *out, int n) {
     uint32_t Q[16];
     memset(Q, 0, sizeof(Q));
     uint32_t s = (uint32_t)(seed & 0xFFFFFFFFu);
-    int iters = (mode == 3) ? 15 : 16;
-    for (int i = 0; i < iters; i++) {
+    for (int i = 0; i < 16; i++) {
         s ^= s << 13;
         s ^= s >> 17;
         s ^= s << 5;
         Q[i] = s;
     }
     uint32_t hi = (uint32_t)(seed >> 32), lo = (uint32_t)(seed & 0xFFFFFFFFu);
-    if (mode == 0 || mode == 3) Q[15] = hi ^ lo;
-    else if (mode == 1) Q[15] ^= (hi ^ lo);
-    uint32_t c = 362436, idx = 15;
+    Q[15] = hi ^ lo;
+    uint32_t c = c0, idx = i0;
     for (int i = 0; i < n; i++) {
         cmwcStep(Q, &c, &idx);
         out[i] = Q[idx];
@@ -260,22 +281,20 @@ static void runStream(uint64_t seed, int mode, uint32_t *out, int n) {
 static void logSims(void) {
     uint64_t eff = gRSSeed ^ (uint64_t)gRSIter;
     long long st = gRSState;
-    logLine([NSString stringWithFormat:@"RS obj=%llx state=%lld seed=%llu iter=%lld eff=%llu",
-             gRSObj, st, gRSSeed, gRSIter, eff]);
+    logLine([NSString stringWithFormat:@"RS obj=%llx state=%lld seed=%llu iter=%lld eff=%llu c=%u i=%u",
+             gRSObj, st, gRSSeed, gRSIter, eff, gConstC, gConstI]);
     if (st < 0 || st > 2000000) { logLine(@"SIM state out of range"); return; }
-    int n = (int)st + 5;
+    int n = (int)st + 6;
     uint32_t *vals = malloc(sizeof(uint32_t) * n);
     if (!vals) return;
-    for (int m = 0; m < 4; m++) {
-        runStream(eff, m, vals, n);
-        int d1 = 1 + (int)(((uint64_t)vals[st] * 6) >> 32);
-        int d2 = 1 + (int)(((uint64_t)vals[st + 1] * 6) >> 32);
-        NSMutableString *sv = [NSMutableString string];
-        for (int k = (int)st - 2; k <= (int)st + 3; k++)
-            if (k >= 0 && k < n) [sv appendFormat:@"%08x ", vals[k]];
-        logLine([NSString stringWithFormat:@"SIM m=%d st=%lld dice=%d,%d vals=%s", m, st, d1, d2, sv.UTF8String]);
-        if (m == 0) { gNextA = d1; gNextB = d2; gPredA = d1; gPredB = d2; }
-    }
+    runStream(eff, gConstC, gConstI, vals, n);
+    int d1 = 1 + (int)(((uint64_t)vals[st] * 6) >> 32);
+    int d2 = 1 + (int)(((uint64_t)vals[st + 1] * 6) >> 32);
+    NSMutableString *sv = [NSMutableString string];
+    for (int k = (int)st - 2; k <= (int)st + 5; k++)
+        if (k >= 0 && k < n) [sv appendFormat:@"%08x ", vals[k]];
+    logLine([NSString stringWithFormat:@"SIM st=%lld dice=%d,%d vals=%s", st, d1, d2, sv.UTF8String]);
+    gNextA = d1; gNextB = d2; gPredA = d1; gPredB = d2;
     free(vals);
     refreshPrediction();
 }
@@ -351,7 +370,6 @@ static void cbU16(uint8_t *base, size_t len, uint64_t ra) {
         if (dup) continue;
         if (gU16Cnt >= 16) continue;
         gU16Objs[gU16Cnt++] = obj;
-        logLine([NSString stringWithFormat:@"U16 obj=%llx", obj]);
     }
 }
 
@@ -394,13 +412,10 @@ static void scanForPR(void) {
         gU16Cnt = 0; gRSObjCnt = 0; gRSObj = 0;
         gScanInfo = @"scan";
         refreshPrediction();
-
         walkRegions(cbU16, NO);
         logLine([NSString stringWithFormat:@"U16PASS bytes=%llu objs=%d", gPassBytes, gU16Cnt]);
-
         walkRegions(cbRef, NO);
         logLine([NSString stringWithFormat:@"REFPASS bytes=%llu objs=%d", gPassBytes, gRSObjCnt]);
-
         if (readRS()) {
             logSims();
             gScanInfo = @"ok";
@@ -743,7 +758,8 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE33 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE34 ===", (long)time(NULL)]);
+    readCtorConst();
     hookCloudKit();
     hookDeviceCheck();
     installNetHooks();
