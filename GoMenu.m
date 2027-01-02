@@ -25,7 +25,7 @@ static uint64_t gUFBase = 0;
 static uint64_t gOrig188 = 0, gOrig198 = 0;
 static volatile int gHooked = 0;
 
-static char gQ[16][512];
+static char gQ[32][512];
 static volatile int gQH = 0, gQT = 0;
 
 static uint64_t gBestRS = 0;
@@ -196,7 +196,7 @@ static void simulate(uint64_t seed, long long state, int *a, int *b) {
 
 static void queueLine(const char *s, int len) {
     if (len > 500) len = 500;
-    int next = (gQT + 1) & 15;
+    int next = (gQT + 1) & 31;
     if (next == gQH) return;
     memcpy(gQ[gQT], s, len);
     gQ[gQT][len] = 0;
@@ -263,7 +263,7 @@ static uint32_t hook198(void *self, int a, int b) {
 static void flushBufs(void) {
     while (gQH != gQT) {
         int h = gQH;
-        gQH = (gQH + 1) & 15;
+        gQH = (gQH + 1) & 31;
         logLine([NSString stringWithUTF8String:gQ[h]]);
     }
 }
@@ -400,45 +400,48 @@ static void refreshRS(void) {
     refreshUI();
 }
 
-/* STATE92: look for a live PseudoRandom instance with a fresh dice seed */
-static int gPRFound = 0;
-static uint64_t gPRFoundAddr = 0;
-static int gPRFoundA = 0, gPRFoundB = 0;
-static unsigned long long gPRFoundK = 0;
+/* STATE93: every PseudoRandom instance, any seed, with its next draws */
+static int gPRAll = 0;
 
-static void cbPR(uint8_t *base, size_t len, uint64_t ra) {
+static void cbPRAll(uint8_t *base, size_t len, uint64_t ra) {
     for (size_t off = 0; off + 8 <= len; off += 8) {
         uint64_t v;
         memcpy(&v, base + off, 8);
         if (v != gPRClass) continue;
+        if (gPRAll >= 24) return;
         uint64_t obj = ra + off;
-        uint64_t qptr = 0; uint32_t cnt = 0;
+        uint64_t qptr = 0;
+        uint32_t c = 0, i = 0, cnt = 0;
         if (!readMem(obj + 0x20, &qptr, 8)) continue;
+        if (!readMem(obj + 0x28, &c, 4)) continue;
+        if (!readMem(obj + 0x2c, &i, 4)) continue;
         if (!readMem(obj + 0x30, &cnt, 4)) continue;
-        if (cnt != 0) continue;
         if (qptr < 0x100000000ULL) continue;
         uint32_t Q[16];
         if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
-        uint64_t seed = seedFromQ(Q);
-        if (!validSeed(seed, Q)) continue;
-        if (!isDiceSeed(seed)) continue;
-        gPRFound++;
-        gPRFoundAddr = obj;
-        gPRFoundK = seed ^ gRSSeed;
-        simulate(seed, gRSState, &gPRFoundA, &gPRFoundB);
+        uint32_t Qc[16];
+        memcpy(Qc, Q, sizeof(Qc));
+        uint32_t cc = c, ii = i;
+        cmwcStep(Qc, &cc, &ii);
+        uint32_t v1 = Qc[ii];
+        cmwcStep(Qc, &cc, &ii);
+        uint32_t v2 = Qc[ii];
+        gPRAll++;
+        logLine([NSString stringWithFormat:
+                 @"PRALL %llx cnt=%u c=%u i=%u v1=%u v2=%u a=%u b=%u m1=%u m2=%u",
+                 obj, cnt, c, i, v1, v2,
+                 (unsigned)(1 + (((uint64_t)v1 * 211) >> 32)),
+                 (unsigned)(1 + (((uint64_t)v2 * 211) >> 32)),
+                 (unsigned)(v1 % 211 + 1),
+                 (unsigned)(v2 % 211 + 1)]);
     }
 }
 
-static void scanPR(void) {
+static void scanPRAll(void) {
     if (!gPRClass) return;
-    gPRFound = 0;
-    walkRegions(cbPR, NO);
-    if (gPRFound) {
-        logLine([NSString stringWithFormat:@"PRSCAN found=%d addr=%llx k=%llu pred=%d,%d st=%lld",
-                 gPRFound, gPRFoundAddr, gPRFoundK, gPRFoundA, gPRFoundB, gRSState]);
-    } else {
-        logLine(@"PRSCAN none");
-    }
+    gPRAll = 0;
+    walkRegions(cbPRAll, NO);
+    logLine([NSString stringWithFormat:@"PRALLN %d", gPRAll]);
 }
 
 static void installHooks(void) {
@@ -694,7 +697,7 @@ static void setTrustPrefs(void) {
 }
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN");
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); scanPR(); });
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); scanPRAll(); });
 }
 @end
 static MMBtn *gBtn;
@@ -787,7 +790,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE92 ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE93 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
