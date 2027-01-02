@@ -42,6 +42,8 @@ static int gCapCount = 0;
 static int gLastA = 0, gLastB = 0;
 static unsigned long long gLastK = 0;
 
+static uint64_t gPRClass = 0;
+
 static long long nowMs(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -271,7 +273,6 @@ static void flushBufs(void) {
 typedef void (*RegCB)(uint8_t *base, size_t len, uint64_t ra);
 static uint64_t gPRStr[8]; static int gPRStrCnt;
 static uint64_t gCls[16]; static int gClsCnt;
-static uint64_t gPRClass = 0;
 static uint64_t gU16[16]; static int gU16Cnt;
 static long long gBestSt = -1;
 
@@ -397,6 +398,47 @@ static void refreshRS(void) {
     walkRegions(cbRS, NO);
     logLine([NSString stringWithFormat:@"RS st=%lld iter=%lld", gRSState, gRSIter]);
     refreshUI();
+}
+
+/* STATE92: look for a live PseudoRandom instance with a fresh dice seed */
+static int gPRFound = 0;
+static uint64_t gPRFoundAddr = 0;
+static int gPRFoundA = 0, gPRFoundB = 0;
+static unsigned long long gPRFoundK = 0;
+
+static void cbPR(uint8_t *base, size_t len, uint64_t ra) {
+    for (size_t off = 0; off + 8 <= len; off += 8) {
+        uint64_t v;
+        memcpy(&v, base + off, 8);
+        if (v != gPRClass) continue;
+        uint64_t obj = ra + off;
+        uint64_t qptr = 0; uint32_t cnt = 0;
+        if (!readMem(obj + 0x20, &qptr, 8)) continue;
+        if (!readMem(obj + 0x30, &cnt, 4)) continue;
+        if (cnt != 0) continue;
+        if (qptr < 0x100000000ULL) continue;
+        uint32_t Q[16];
+        if (!readMem(qptr + 0x20, Q, sizeof(Q))) continue;
+        uint64_t seed = seedFromQ(Q);
+        if (!validSeed(seed, Q)) continue;
+        if (!isDiceSeed(seed)) continue;
+        gPRFound++;
+        gPRFoundAddr = obj;
+        gPRFoundK = seed ^ gRSSeed;
+        simulate(seed, gRSState, &gPRFoundA, &gPRFoundB);
+    }
+}
+
+static void scanPR(void) {
+    if (!gPRClass) return;
+    gPRFound = 0;
+    walkRegions(cbPR, NO);
+    if (gPRFound) {
+        logLine([NSString stringWithFormat:@"PRSCAN found=%d addr=%llx k=%llu pred=%d,%d st=%lld",
+                 gPRFound, gPRFoundAddr, gPRFoundK, gPRFoundA, gPRFoundB, gRSState]);
+    } else {
+        logLine(@"PRSCAN none");
+    }
 }
 
 static void installHooks(void) {
@@ -652,7 +694,7 @@ static void setTrustPrefs(void) {
 }
 - (void)scanTapped:(id)s {
     logLine(@"USERSCAN");
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); });
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ refreshRS(); scanPR(); });
 }
 @end
 static MMBtn *gBtn;
@@ -745,7 +787,7 @@ static void buildOverlay(void) {
 
 __attribute__((constructor)) static void start(void) {
     logInit();
-    logLine([NSString stringWithFormat:@"=== start %ld build=STATE91 FINAL ===", (long)time(NULL)]);
+    logLine([NSString stringWithFormat:@"=== start %ld build=STATE92 ===", (long)time(NULL)]);
     hookCloudKit();
     hookDeviceCheck();
     setTrustPrefs();
